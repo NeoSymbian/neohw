@@ -75,6 +75,12 @@ impl Alerts {
         !self.dnd(utc_s) || (self.exceptions && self.decided.iter().any(|d| d.0 == id && d.1))
     }
 
+    /// Under Do not disturb with its exception, a call whose number hasn't arrived: whether it alerts isn't known yet.
+    #[must_use]
+    pub fn undecided(&self, id: u8, utc_s: i64) -> bool {
+        self.dnd(utc_s) && self.exceptions && !self.decided.iter().any(|d| d.0 == id)
+    }
+
     /// Whether a new message may buzz and chime.
     #[must_use]
     pub fn message_alerts(&self, utc_s: i64) -> bool {
@@ -163,6 +169,22 @@ mod tests {
         a.retain(|id| id != 1);
         a.observe(1, "+37491000001", true, 2 * MIN);
         assert!(a.call_alerts(1, 0), "a new call with a reused ID");
+    }
+
+    #[test]
+    fn a_call_is_undecided_only_while_its_exception_could_still_apply() {
+        let mut a = dnd(true, &["+37491000002"]);
+        assert!(a.undecided(1, 0));
+        a.observe(1, "+37491000002", true, 0);
+        assert!(!a.undecided(1, 0));
+        assert!(
+            !dnd(false, &[]).undecided(1, 0),
+            "no exception: held whatever the number"
+        );
+        assert!(
+            !Alerts::default().undecided(1, 0),
+            "no DND: rings whatever the number"
+        );
     }
 
     #[test]

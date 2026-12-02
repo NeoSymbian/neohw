@@ -494,9 +494,11 @@ impl Daemon {
     /// settings.bin onto what is in memory, but what a request already changed. `Err`: unreadable still.
     fn load_settings(&mut self) -> Result<(), i32> {
         let read = sys::load_private(SETTINGS_PATH, 16);
-        let saved = match modem_ipc::saved::resolve(read.as_deref().map_err(|e| *e)) {
-            // not absence: kept as settings.bad (unresolved if that fails), then the defaults replace it
-            Err(modem_ipc::saved::DAMAGED) => set_aside().map(|()| None)?,
+        let read = read.as_deref().map_err(|e| *e);
+        let saved = match modem_ipc::saved::resolve(read) {
+            // not absence: kept as settings.bad (unresolved if that fails), then the defaults replace it; a read that
+            // failed with KErrCorrupt (the same -20) is an I/O error: kept and read again
+            Err(modem_ipc::saved::DAMAGED) if read.is_ok() => set_aside().map(|()| None)?,
             r => r?,
         };
         self.settings_unread = None;
@@ -685,7 +687,10 @@ impl Daemon {
             .iter()
             .find(|c| c.state == modem_ipc::call::WAITING)
             .map(|c| c.id);
-        if waiting != self.waiting_alert {
+        // a waiting call whose number is still on its way under DND's exception is decided (and buzzes) when it comes
+        if waiting != self.waiting_alert
+            && !waiting.is_some_and(|id| self.alerts.undecided(id, utc_s))
+        {
             self.waiting_alert = waiting;
             if waiting.is_some_and(|id| self.alerts.call_alerts(id, utc_s))
                 && talking

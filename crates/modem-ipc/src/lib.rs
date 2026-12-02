@@ -609,6 +609,7 @@ pub mod saved {
     ///
     /// # Errors
     /// The read's error, other than not found (-1) and path not found (-12); [`DAMAGED`] for bytes that don't decode.
+    /// A read that itself failed with KErrCorrupt passes through as the same -20: only an `Ok` read is damaged bytes.
     pub fn resolve(read: Result<&[u8], i32>) -> Result<Option<Saved>, i32> {
         match read {
             Ok(b) => decode(b).map(Some).ok_or(DAMAGED),
