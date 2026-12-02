@@ -75,6 +75,8 @@ struct Daemon {
     alert_dismissed: Option<u8>,
     /// the call Silence quietened (op::SILENCE): no tone or vibration until it stops ringing; the settings stay
     silenced: Option<u8>,
+    /// (2.10) Do not disturb and its exceptions, from the Phone app (op::ALERT_POLICY)
+    alerts: modem::phone_rules::alert::Alerts,
     waiting_alert: Option<u8>,
     haptic_error: i32,
     /// a new message's tone plays until here (ms), its second buzz comes here (0 = none)
@@ -97,6 +99,22 @@ struct Changed {
 }
 
 const SETTINGS_PATH: &str = "C:\\private\\e0003001\\settings.bin";
+
+/// A damaged settings.bin (or the `.new` sys::load_private read in its place) renamed to settings.bad.
+fn set_aside() -> Result<(), i32> {
+    let fs = e32::fs::Fs::connect()?;
+    let bad = "C:\\private\\e0003001\\settings.bad";
+    match fs.delete(bad) {
+        Ok(()) | Err(err::KERR_NOT_FOUND) => {}
+        Err(e) => return Err(e),
+    }
+    match fs.rename(SETTINGS_PATH, bad) {
+        Err(err::KERR_NOT_FOUND) => fs.rename(&alloc::format!("{SETTINGS_PATH}.new"), bad)?,
+        r => r?,
+    }
+    dprintln!("[modemd] settings.bin damaged: kept as settings.bad, the defaults replace it");
+    Ok(())
+}
 
 impl Daemon {
     fn status(&self) -> Status {
@@ -476,7 +494,11 @@ impl Daemon {
     /// settings.bin onto what is in memory, but what a request already changed. `Err`: unreadable still.
     fn load_settings(&mut self) -> Result<(), i32> {
         let read = sys::load_private(SETTINGS_PATH, 16);
-        let saved = modem_ipc::saved::resolve(read.as_deref().map_err(|e| *e))?;
+        let saved = match modem_ipc::saved::resolve(read.as_deref().map_err(|e| *e)) {
+            // not absence: kept as settings.bad (unresolved if that fails), then the defaults replace it
+            Err(modem_ipc::saved::DAMAGED) => set_aside().map(|()| None)?,
+            r => r?,
+        };
         self.settings_unread = None;
         let Some(saved) = saved else { return Ok(()) };
         let c = self.changed;
@@ -595,13 +617,40 @@ impl Daemon {
         }) {
             self.silenced = None;
         }
+        let now = time::millis();
+        // (2.10) every incoming call is noted for the repeat rule; under Do not disturb it rings only if excepted
+        let utc_s = Hal.utc_ms() / 1000;
+        let alerting = |c: &modem_ipc::Call| {
+            c.incoming
+                && matches!(
+                    c.state,
+                    modem_ipc::call::INCOMING | modem_ipc::call::WAITING
+                )
+        };
+        for c in modem.status.calls.as_slice().iter().filter(|c| alerting(c)) {
+            use modem::phone_rules::caller::presentation;
+            let known = !c.number.as_str().is_empty()
+                || matches!(
+                    c.presentation,
+                    presentation::RESTRICTED | presentation::UNAVAILABLE
+                );
+            self.alerts.observe(c.id, c.number.as_str(), known, now);
+        }
+        self.alerts.retain(|id| {
+            modem
+                .status
+                .calls
+                .as_slice()
+                .iter()
+                .any(|c| c.id == id && alerting(c))
+        });
         let ringing = modem.status.calls.as_slice().iter().any(|c| {
             c.incoming
                 && c.state == modem_ipc::call::INCOMING
                 && self.alert_dismissed != Some(c.id)
                 && self.silenced != Some(c.id)
+                && self.alerts.call_alerts(c.id, utc_s)
         });
-        let now = time::millis();
         if ringing && !talking && !modem.status.airplane && modem.status.ring.vibrate {
             if now >= self.haptic_at {
                 // SAFETY: HAPTIC uses scalar duration/amplitude fields and no buffer.
@@ -638,7 +687,11 @@ impl Daemon {
             .map(|c| c.id);
         if waiting != self.waiting_alert {
             self.waiting_alert = waiting;
-            if waiting.is_some() && talking && !modem.status.airplane && modem.status.ring.vibrate {
+            if waiting.is_some_and(|id| self.alerts.call_alerts(id, utc_s))
+                && talking
+                && !modem.status.airplane
+                && modem.status.ring.vibrate
+            {
                 // SAFETY: HAPTIC uses scalar duration/amplitude fields and no buffer.
                 let r = unsafe {
                     hal_io(
@@ -664,6 +717,7 @@ impl Daemon {
                 && !ringing
                 && !modem.status.airplane
                 && mode != modem_ipc::sms::ALERT_SILENT
+                && self.alerts.message_alerts(utc_s)
             {
                 // SAFETY: HAPTIC uses scalar duration/amplitude fields and no buffer.
                 let r = unsafe {
@@ -825,6 +879,7 @@ impl Service for Daemon {
                 | op::SMS_READ
                 | op::SMS_EDIT
                 | op::SMS_SETTINGS
+                | op::ALERT_POLICY
         ) && !matches!(self.phase, Phase::Running)
             && !(audio_op && (self.hub.adsp == hub_ipc::adsp::UP))
         {
@@ -1106,6 +1161,48 @@ impl Service for Daemon {
                     }
                 }
             }
+            // (2.10) Do not disturb for calls and messages: held by the daemon, so it outlives a modem restart
+            op::ALERT_POLICY if !modem_ipc::alert::caller_allowed(msg.client_sid()) => {
+                dprintln!("[modemd] alert policy refused to {:08x}", msg.client_sid());
+                err::KERR_PERMISSION_DENIED
+            }
+            op::ALERT_POLICY => {
+                let flags = msg.int(0);
+                let read = msg.des_len(1).and_then(|n| {
+                    if n <= modem_ipc::MAX_KNOWN_BYTES && n % 4 == 0 {
+                        msg.read8_vec(1)
+                    } else {
+                        Err(err::KERR_ARGUMENT)
+                    }
+                });
+                match read {
+                    _ if flags & !(modem_ipc::alert::DND | modem_ipc::alert::EXCEPTIONS) != 0 => {
+                        err::KERR_ARGUMENT
+                    }
+                    Err(e) => e,
+                    Ok(b) => {
+                        let keys: Vec<u32> = b
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|k| u32::from_le_bytes(*k))
+                            .collect();
+                        dprintln!(
+                            "[modemd] alert policy: flags {}, {} favourites, until {}",
+                            flags,
+                            keys.len(),
+                            msg.int(2) as u32
+                        );
+                        self.alerts.set(
+                            flags & modem_ipc::alert::DND != 0,
+                            flags & modem_ipc::alert::EXCEPTIONS != 0,
+                            i64::from(msg.int(2) as u32),
+                            keys,
+                        );
+                        err::KERR_NONE
+                    }
+                }
+            }
             // SMS (v2.3)
             op::SMS_SEND => {
                 let read = |i: usize, max: usize| {
@@ -1292,6 +1389,7 @@ fn main() -> i32 {
         haptic_at: 0,
         alert_dismissed: None,
         silenced: None,
+        alerts: Default::default(),
         waiting_alert: None,
         haptic_error: 0,
         sms_tone_until: 0,
@@ -1302,16 +1400,16 @@ fn main() -> i32 {
         changed: Changed::default(),
     };
     // Ordinary C: settings only; modem EFS remains RAM-backed (G4).
+    // C7 or C8, with or without the tones' byte (and the `.new` a cut mid-save left, sys::load_private); an
+    // unreadable one (the file server too) is tried again and never overwritten meanwhile
+    if let Err(e) = d.load_settings() {
+        dprintln!(
+            "[modemd] settings.bin unreadable ({}): kept, read again later",
+            e
+        );
+        d.settings_unread = Some(0);
+    }
     if let Ok(fs) = e32::fs::Fs::connect() {
-        // C7 or C8, with or without the tones' byte (and the `.new` a cut mid-save left, sys::load_private); an
-        // unreadable one is tried again and never overwritten meanwhile
-        if let Err(e) = d.load_settings() {
-            dprintln!(
-                "[modemd] settings.bin unreadable ({}): kept, read again later",
-                e
-            );
-            d.settings_unread = Some(0);
-        }
         // the call log (C8): a missing or unreadable calls.db starts an empty one
         if let Some(m) = &mut d.modem
             && let Ok(f) = e32::fs::File::open(
