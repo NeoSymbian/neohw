@@ -33,6 +33,9 @@
 //!   epoch); arg 2 = 0 keeps the 533-byte reply. A 2.8 MODEMD writes 533 bytes into the bigger buffer: decode what
 //!   was written ([`Status::decode`]) and offer no PIN change then. [`op::SET_PIN_PROTECTION`] and
 //!   [`op::CHANGE_PIN`] (NEOSET only) complete when the card answered and was read again ([`pin`] results).
+//! - v2.10 (D9): [`op::ALERT_POLICY`]: the Phone app pushes Do not disturb, its end, its exception and the favourites'
+//!   number hashes; MODEMD then holds a call's ring and vibration (favourites and repeat callers excepted) and a new
+//!   message's buzz and tone (`phone_rules::alert`). A 2.9 MODEMD answers KErrNotSupported (-5): everything rings.
 //!
 //! Each op completes with KErrNone or an error: KErrNotReady (-18) without a modem/call to act on, KErrArgument (-6)
 //! for a number it refuses.
@@ -43,7 +46,7 @@ pub const NAME: &str = "NeoModem";
 /// (e32's `Session::connect_checked`), and other servers check it as the sender.
 pub const SERVER_SID: u32 = 0xE000_3001;
 /// major, minor, build
-pub const VERSION: (i8, i8, i16) = (2, 9, 0);
+pub const VERSION: (i8, i8, i16) = (2, 10, 0);
 
 pub mod op {
     pub const STATUS: i32 = 1;
@@ -98,7 +101,11 @@ pub mod op {
     /// (2.6) arg0 call ID (0 = primary): stop ringing and vibrating for that call only (Silence). The ring settings
     /// stay as they are.
     pub const SILENCE: i32 = 28;
-    // 29-30 are kept for D9's ALERT_POLICY and D4's OWNER_USAGE.
+    /// (2.10, the shell or NEOPHONE) arg0 [`super::alert`] flags; arg1 des8 the favourites' number hashes (u32 LE
+    /// each, `phone_rules::block::known_key`, at most [`super::MAX_KNOWN_BYTES`]); arg2 the UTC second Do not disturb
+    /// ends at (0 = until turned off). Kept in memory until MODEMD restarts: send it at every connect and change.
+    pub const ALERT_POLICY: i32 = 29;
+    // 30 is kept for D4's OWNER_USAGE.
     /// (2.9, NEOSET only) arg0 des8 the current PIN, arg1 1 = ask for it at start, 0 = don't, arg2 the card epoch and
     /// arg3 the modem generation of the extended status this session read; the card's tries in that status must still
     /// be the card's (else [`super::pin::STALE`]). The epoch changes with the card's slot or application, so the
@@ -572,21 +579,40 @@ pub mod tone {
     }
 }
 
+/// [`op::ALERT_POLICY`]'s arg0 flags.
+pub mod alert {
+    /// Do not disturb is on (`notify.dnd`)
+    pub const DND: i32 = 1;
+    /// favourites and repeat callers ring through it (`notify.dndfav`)
+    pub const EXCEPTIONS: i32 = 2;
+
+    /// Only the shell and NEOPHONE set the policy.
+    #[must_use]
+    pub fn caller_allowed(sid: u32) -> bool {
+        matches!(sid, super::tone::SYSSTART_SID | super::tone::PHONE_SID)
+    }
+}
+
 /// MODEMD's `settings.bin`: C7 (airplane, the ring), C8 (+ caller ID, the log's days); since 2.7 (SE2b) a C8 record
 /// may carry a 10th byte, the tones. An older MODEMD reads the file into 9 bytes and checks only those, so it keeps
 /// reading it (and loses only the tones).
 pub mod saved {
     use super::Ring;
 
-    /// What MODEMD may do with `settings.bin` after reading it at boot: `Ok(Some)` its settings, `Ok(None)` none
-    /// (absent, or damaged: the defaults may replace it), `Err` it couldn't be read (an I/O error), so it must not be
-    /// overwritten until a later read resolves it. `read` is `sys::load_private`'s answer.
+    /// KErrCorrupt: bytes no MODEMD wrote (or a newer one's record after a rollback), which are not absence.
+    pub const DAMAGED: i32 = -20;
+
+    /// What MODEMD may do with `settings.bin` after reading it at boot: `Ok(Some)` its settings, `Ok(None)` none (absent:
+    /// the defaults may replace it), `Err` it couldn't be read (an I/O error), so it must not be overwritten until a
+    /// later read resolves it; [`DAMAGED`]: MODEMD keeps the file aside before the defaults replace it. `read` is
+    /// `sys::load_private`'s answer.
     ///
     /// # Errors
-    /// The read's error, other than not found (-1) and path not found (-12).
+    /// The read's error, other than not found (-1) and path not found (-12); [`DAMAGED`] for bytes that don't decode.
+    /// A read that itself failed with KErrCorrupt passes through as the same -20: only an `Ok` read is damaged bytes.
     pub fn resolve(read: Result<&[u8], i32>) -> Result<Option<Saved>, i32> {
         match read {
-            Ok(b) => Ok(decode(b)),
+            Ok(b) => decode(b).map(Some).ok_or(DAMAGED),
             Err(-1 | -12) => Ok(None),
             Err(e) => Err(e),
         }
@@ -1033,7 +1059,8 @@ mod tests {
         assert_eq!(resolve(Ok(&bytes(&s))), Ok(Some(s)));
         assert_eq!(resolve(Err(-1)), Ok(None));
         assert_eq!(resolve(Err(-12)), Ok(None));
-        assert_eq!(resolve(Ok(&[1, 2, 3])), Ok(None));
+        assert_eq!(resolve(Ok(&[1, 2, 3])), Err(DAMAGED));
+        assert_eq!(resolve(Ok(&[])), Err(DAMAGED));
         assert_eq!(resolve(Err(-18)), Err(-18));
         assert_eq!(resolve(Err(-20)), Err(-20));
         // a chosen tone: C8's nine bytes and the tones' byte, so an older MODEMD (it reads 9 bytes) still takes the
@@ -1094,6 +1121,9 @@ mod tests {
         assert!(!caller_allowed(PHONE_SID, pack(BEEP, BUILT_IN)));
         assert!(!caller_allowed(0xE000_2007, 0)); // Settings goes through the shell
         assert!(!caller_allowed(0, 0));
+        assert!(super::alert::caller_allowed(SYSSTART_SID));
+        assert!(super::alert::caller_allowed(PHONE_SID));
+        assert!(!super::alert::caller_allowed(0xE000_2007));
         // settings.bin keeps the built-in tone in their place
         assert_eq!(persisted((5, TWO_BEEPS)), (BUILT_IN, TWO_BEEPS));
         assert_eq!(persisted((NONE, 15)), (NONE, BUILT_IN));
