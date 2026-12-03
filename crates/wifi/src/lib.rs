@@ -17,11 +17,11 @@ pub use wlfw;
 /// our WLFW client port
 pub const PORT: u32 = 0x26;
 const MODEM_NODE: u32 = 0;
-/// DTB wlan-msa@94d00000: the MSA carve-out the Wi-Fi firmware may use
-const WLAN_MSA: (u64, u32) = (0x94d0_0000, 0x10_0000);
 
 /// What the firmware's start needs from the device (kernel HALs and the vendor partition).
 pub trait Hal {
+    /// The MSA carve-out the Wi-Fi firmware may use: (address, size).
+    fn msa(&mut self) -> (u64, u32);
     /// Hand the firmware's MSA regions to its VMIDs (TrustZone; HAL WlanMsa). W1.
     fn wlan_msa(&mut self, regions: &[wlfw::Region]) -> Result<(), i32>;
     /// The board data file for `board_id` (vendor_a), or empty if there is none.
@@ -95,7 +95,8 @@ impl Firmware {
     pub fn event(&mut self, bus: &mut dyn Bus, hal: &mut dyn Hal, e: &Event) {
         match e {
             Event::ServerUp(s) if s.service == wlfw::SERVICE && s.node == MODEM_NODE => {
-                let mut c = wlfw::Client::new(WLAN_MSA.0, WLAN_MSA.1);
+                let (addr, size) = hal.msa();
+                let mut c = wlfw::Client::new(addr, size);
                 let steps = c.start();
                 self.client = Some(((s.node, s.port), c));
                 self.enabled = false;
@@ -239,6 +240,9 @@ mod tests {
         }
     }
     impl Hal for Fake {
+        fn msa(&mut self) -> (u64, u32) {
+            (0x94d0_0000, 0x10_0000)
+        }
         fn wlan_msa(&mut self, _: &[wlfw::Region]) -> Result<(), i32> {
             self.msa += 1;
             Ok(())

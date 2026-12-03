@@ -74,12 +74,15 @@ pub enum Action {
 pub type ReadFn<'a> = dyn FnMut(&str, usize, &mut [u8]) -> Result<usize, i32> + 'a;
 
 const FW_PREFIX: &str = "/readonly/firmware/image/";
+/// OnePlus's name for the same folder (the 6T's modem asks here first: `firmware_mnt` is its `modem` partition)
+const FW_MNT_PREFIX: &str = "/readonly/vendor/firmware_mnt/image/";
 /// files the modem writes and reads back (kept in RAM by the router)
 pub const RW_PREFIX: &str = "/readwrite/";
 const VENDOR_PREFIX: &str = "/readonly/vendor/firmware/";
 
 /// Where a read-only firmware file lives:
-/// - `/readonly/firmware/image/name.ext` -> modem_a `IMAGE/NAME.EXT` (FAT16, an 8.3 name);
+/// - `/readonly/firmware/image/name.ext` or `/readonly/vendor/firmware_mnt/image/name.ext` -> modem_a
+///   `IMAGE/NAME.EXT` (FAT16, an 8.3 name);
 /// - `/readonly/vendor/firmware/name` -> vendor_a `vendor/firmware/name` (ext4; the phone keeps `wlanmdsp.mbn`
 ///   there, not on modem_a: W0, 2026-11-12).
 ///
@@ -94,7 +97,9 @@ pub fn firmware_path(name: &str) -> Option<String> {
         return (plain(file) && file.len() <= 64 && !file.starts_with('.'))
             .then(|| alloc::format!("vendor/firmware/{file}"));
     }
-    let file = name.strip_prefix(FW_PREFIX)?;
+    let file = name
+        .strip_prefix(FW_PREFIX)
+        .or_else(|| name.strip_prefix(FW_MNT_PREFIX))?;
     let (base, ext) = file.split_once('.').unwrap_or((file, ""));
     let ok = |s: &str, max: usize| {
         s.len() <= max
@@ -449,6 +454,22 @@ mod tests {
         assert_eq!(&w[0][..4], &[0, 3, 0, 3]);
         assert_eq!(w[0].len(), 4 + 10000 - 8192);
         assert_eq!(reader(&r, &ack(3), &mut file), (Vec::new(), true));
+    }
+
+    #[test]
+    fn oneplus_firmware_mnt_is_modem_a_image() {
+        assert_eq!(
+            firmware_path("/readonly/vendor/firmware_mnt/image/wlanmdsp.mbn").as_deref(),
+            Some("IMAGE/WLANMDSP.MBN")
+        );
+        for bad in [
+            "/readonly/vendor/firmware_mnt/image/../x.mbn",
+            "/readonly/vendor/firmware_mnt/image/sub/x.mbn",
+            "/readonly/vendor/firmware_mnt/image/",
+            "/readonly/vendor/firmware_mnt/x.mbn",
+        ] {
+            assert_eq!(firmware_path(bad), None, "{bad}");
+        }
     }
 
     #[test]

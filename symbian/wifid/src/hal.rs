@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use e32::dprintln;
 use e32::sys::TPtr8;
-use sys::{Io, WLAN_MSA, WLAN_START, ext4_err, hal, hal_io, vendor_file};
+use sys::{Io, WLAN_MSA, WLAN_START, ext4_err, fw_read, hal, hal_io, vendor_file};
 
 const WLAN_SCAN: i32 = 0x4e1e;
 const WLAN_LINK: i32 = 0x4e1f;
@@ -16,6 +16,21 @@ const PRNG: i32 = 0x4e23;
 pub struct Fw;
 
 impl wifi::Hal for Fw {
+    /// WlanMsa op 2: the board's carve-out (address >> 12); the Pixel's kernel has no op 2, so its DTB wlan-msa@94d00000
+    fn msa(&mut self) -> (u64, u32) {
+        let io = Io {
+            a: 2,
+            b: 0,
+            len: 0,
+            buf: 0,
+        };
+        // SAFETY: op 2 reads no buffer.
+        let r = unsafe { hal_io(WLAN_MSA, io) }.0;
+        let addr = if r > 0 { (r as u64) << 12 } else { 0x94d0_0000 };
+        dprintln!("[wifid] wlfw: MSA at {addr:#x}");
+        (addr, 0x10_0000)
+    }
+
     fn wlan_start(&mut self) -> Result<(), i32> {
         // SAFETY: WLAN_START takes no arguments or buffers.
         match unsafe { hal(WLAN_START, core::ptr::null_mut(), core::ptr::null_mut()) } {
@@ -41,7 +56,7 @@ impl wifi::Hal for Fw {
         Ok(())
     }
 
-    /// The board data on vendor_a: Pixel 3a XL's `firmware/bdwlan-bonito.bin` (the factory image also has -ROW,
+    /// The board data on vendor_a, then modem_a: Pixel 3a XL's `firmware/bdwlan-bonito.bin` (the factory image also has -ROW,
     /// -USA, -JPN, -VZW regional variants and the 3a's -sargo set), else the generic names.
     /// shortcut: the board name and the default (non-regional) file are fixed; pick by device and region before release.
     fn board_data(&mut self, board_id: u32) -> Vec<u8> {
@@ -63,6 +78,28 @@ impl wifi::Hal for Fw {
             match got {
                 Ok(d) => {
                     dprintln!("[wifid] wlfw: board data from {n}");
+                    return d;
+                }
+                Err(e) => dprintln!("[wifid] wlfw: no {n} ({e})"),
+            }
+        }
+        // OnePlus keeps them on modem_a (the 6T: IMAGE/BDWLAN.BIN, .B15, .B30...; vendor_a has none)
+        for n in [
+            alloc::format!("IMAGE/BDWLAN.B{:02X}", board_id & 0xff),
+            String::from("IMAGE/BDWLAN.BIN"),
+        ] {
+            let got = fw_read(&n, 0, &mut []).and_then(|size| {
+                if size > 0x1_0000 {
+                    return Err(-9); // KErrOverflow: one FwRead is 64 KB at most, a board file is ~19 KB
+                }
+                let mut d = alloc::vec![0u8; size];
+                let r = fw_read(&n, 0, &mut d)?;
+                d.truncate(r);
+                Ok(d)
+            });
+            match got {
+                Ok(d) => {
+                    dprintln!("[wifid] wlfw: board data from {n} ({} bytes)", d.len());
                     return d;
                 }
                 Err(e) => dprintln!("[wifid] wlfw: no {n} ({e})"),
