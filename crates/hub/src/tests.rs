@@ -14,6 +14,7 @@ struct Fake {
     logs: Vec<String>,
     /// a firmware file for TFTP reads (any path)
     fw: Vec<u8>,
+    slim_starts: usize,
 }
 
 impl Platform for Fake {
@@ -42,6 +43,10 @@ impl Platform for Fake {
     }
     fn fw_read(&mut self, _path: &str, offset: usize, buf: &mut [u8]) -> Result<usize, i32> {
         Ok(tftp::read_bytes(&self.fw, offset, buf))
+    }
+    fn slim_start(&mut self) -> Result<(), i32> {
+        self.slim_starts += 1;
+        Ok(())
     }
 }
 
@@ -874,4 +879,59 @@ fn a_traced_pin_request_never_shows_its_digits() {
     hub_ipc::Bus::send(&mut r.bus(&mut f), 0x21, (0, 55), &status, false);
     assert!(f.logs.last().unwrap().contains("00"));
     assert!(!f.logs.last().unwrap().contains("redacted"));
+}
+
+#[test]
+fn the_adsp_slimbus_is_selected_then_powered_then_the_kernel_starts() {
+    let (mut m, mut f) = (modem(), fake());
+    let adsp_ns = |port: u32| {
+        let h = Header {
+            ty: qrtr::TYPE_NEW_SERVER,
+            src_node: 5,
+            src_port: PORT_CTRL,
+            dst_node: NODE,
+            dst_port: PORT_CTRL,
+            ..Default::default()
+        };
+        let w = [
+            slim::SERVICE,
+            qrtr::instance_word(slim::VERSION, 0),
+            5,
+            port,
+        ];
+        qrtr::encode(&h, &qrtr::ctrl(qrtr::TYPE_NEW_SERVER, w))
+    };
+    let from_adsp = |payload: &[u8]| {
+        let h = Header {
+            ty: qrtr::TYPE_DATA,
+            src_node: 5,
+            src_port: 9,
+            dst_node: NODE,
+            dst_port: SLIM_PORT,
+            ..Default::default()
+        };
+        qrtr::encode(&h, payload)
+    };
+    m.handle(&mut f, &adsp_ns(9));
+    let (src, dst, id, txn) = req(f.sent.last().unwrap());
+    assert_eq!((src, dst, id), (SLIM_PORT, 9, slim::SELECT_INSTANCE));
+    let r = reply(&f);
+    assert_eq!(r.tlv(0x01), Some(&0u32.to_le_bytes()[..]));
+    assert_eq!(r.tlv(0x10), Some(&2u32.to_le_bytes()[..]));
+    // a reply to someone else's transaction is ignored
+    m.handle(
+        &mut f,
+        &from_adsp(&ok(txn + 7, slim::SELECT_INSTANCE).finish()),
+    );
+    assert_eq!(req(f.sent.last().unwrap()).2, slim::SELECT_INSTANCE);
+    m.handle(&mut f, &from_adsp(&ok(txn, slim::SELECT_INSTANCE).finish()));
+    let (_, _, id, txn) = req(f.sent.last().unwrap());
+    assert_eq!(id, slim::POWER);
+    assert_eq!(reply(&f).tlv(0x01), Some(&2u32.to_le_bytes()[..]));
+    assert_eq!(f.slim_starts, 0);
+    m.handle(&mut f, &from_adsp(&ok(txn, slim::POWER).finish()));
+    assert_eq!(f.slim_starts, 1);
+    // a duplicate answer doesn't start it twice
+    m.handle(&mut f, &from_adsp(&ok(txn, slim::POWER).finish()));
+    assert_eq!(f.slim_starts, 1);
 }
