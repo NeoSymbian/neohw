@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The ADSP, the audio DSP (docs/hardware/modem.md C6): its firmware from vendor_a streamed to the kernel, which has
+//! The ADSP, the audio DSP (docs/hardware/modem.md C6): its firmware from vendor_a (the Pixel) or modem_a `IMAGE/`
+//! (the OnePlus 6T, docs fajita.md OP12a) streamed to the kernel, which has
 //! TrustZone authenticate and start it (HAL AdspLoad, PAS 1), then its two GLINK channels: IPCRTR (QRTR, the same
 //! router as the modem's: the audio PD asks our locator for avs/audio) and APR (the audio services).
 //! The load runs in steps of the daemon's loop (256 KB each), so NeoHub and the modem keep being served.
@@ -9,7 +10,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use e32::{dprintln, time};
-use sys::{ADSP_LOAD, ADSP_STATE, CHAN_RECV, CHAN_SEND, Io, Vendor, hal, hal_io};
+use sys::{ADSP_LOAD, ADSP_STATE, CHAN_RECV, CHAN_SEND, Io, Vendor, fw_read, hal, hal_io};
 
 /// the kernel's receive rings: the ADSP's IPCRTR and APR
 pub const RING_QRTR: u32 = 1;
@@ -23,10 +24,13 @@ const STEP_RUNNING: u32 = 3;
 type Phdr = (u32, u32, u32, u32);
 
 pub struct Load {
-    fs: ext4ro::Fs<Vendor>,
+    /// vendor_a's `firmware/adsp.*`, or None: modem_a's `IMAGE/ADSP.*` through FwRead
+    fs: Option<ext4ro::Fs<Vendor>>,
     phdrs: Vec<Phdr>,
     seg: usize,
     file: Option<ext4ro::Inode>,
+    /// the current modem_a segment file's size (FwRead)
+    image_size: Option<u64>,
     offset: u64,
     buf: Vec<u8>,
     bytes: u64,
@@ -87,6 +91,23 @@ fn phdrs(mdt: &[u8]) -> Option<Vec<Phdr>> {
         .collect()
 }
 
+/// modem_a's name for segment `seg` (FAT 8.3, as the 6T keeps it)
+fn image_segment(seg: usize) -> alloc::string::String {
+    format!("IMAGE/ADSP.B{seg:02}")
+}
+
+/// The whole of a small modem_a file (the .mdt: a few KB) through FwRead.
+fn image_file(path: &str) -> Result<Vec<u8>, i32> {
+    let size = fw_read(path, 0, &mut [])?;
+    if size > CHUNK {
+        return Err(-9); // KErrOverflow
+    }
+    let mut d = vec![0u8; size];
+    let n = fw_read(path, 0, &mut d)?;
+    d.truncate(n);
+    Ok(d)
+}
+
 /// What the kernel copies: PT_LOAD, not the hash segment, with file data (its zero tail the kernel fills).
 fn loadable(p: &Phdr) -> bool {
     p.0 == 1 && p.3 & (7 << 24) != 2 << 24 && p.1 > 0 && p.2 > 0
@@ -99,9 +120,20 @@ impl Adsp {
             ext4ro::Error::Io(e) => e,
             _ => -20, // KErrCorrupt
         };
-        let mut fs = ext4ro::Fs::open(Vendor).map_err(io)?;
-        let mdt = fs.find("firmware/adsp.mdt").map_err(io)?;
-        let mdt = fs.read(&mdt).map_err(io)?;
+        let vendor = ext4ro::Fs::open(Vendor).map_err(io).and_then(|mut fs| {
+            let f = fs.find("firmware/adsp.mdt").map_err(io)?;
+            let mdt = fs.read(&f).map_err(io)?;
+            Ok((fs, mdt))
+        });
+        let (fs, mdt) = match vendor {
+            Ok((fs, mdt)) => (Some(fs), mdt),
+            Err(e) => {
+                dprintln!(
+                    "[hwhub] adsp: no vendor_a firmware/adsp.mdt ({e}); trying modem_a IMAGE/ADSP.MDT"
+                );
+                (None, image_file("IMAGE/ADSP.MDT")?)
+            }
+        };
         let phdrs = phdrs(&mdt).ok_or(-20)?;
         let r = adsp_load(0, 0, 0, &mdt);
         if r < 0 {
@@ -112,6 +144,7 @@ impl Adsp {
             phdrs,
             seg: 0,
             file: None,
+            image_size: None,
             offset: 0,
             buf: vec![0u8; CHUNK],
             bytes: 0,
@@ -220,22 +253,34 @@ impl Load {
                 return Ok(true);
             }
             let filesz = self.phdrs[self.seg].1 as u64;
-            if self.file.is_none() {
-                let f = self
-                    .fs
-                    .find(&format!("firmware/adsp.b{:02}", self.seg))
-                    .map_err(io)?;
-                if f.size < filesz {
-                    return Err(-20);
-                }
-                self.file = Some(f);
-            }
-            let f = self.file.clone().ok_or(NOT_READY)?;
             let want = (filesz - self.offset).min(CHUNK as u64) as usize;
-            let n = self
-                .fs
-                .read_at(&f, self.offset, &mut self.buf[..want])
-                .map_err(io)?;
+            let n = match &mut self.fs {
+                Some(fs) => {
+                    if self.file.is_none() {
+                        let f = fs
+                            .find(&format!("firmware/adsp.b{:02}", self.seg))
+                            .map_err(io)?;
+                        if f.size < filesz {
+                            return Err(-20);
+                        }
+                        self.file = Some(f);
+                    }
+                    let f = self.file.clone().ok_or(NOT_READY)?;
+                    fs.read_at(&f, self.offset, &mut self.buf[..want])
+                        .map_err(io)?
+                }
+                None => {
+                    let path = image_segment(self.seg);
+                    if self.image_size.is_none() {
+                        let size = fw_read(&path, 0, &mut [])? as u64;
+                        if size < filesz {
+                            return Err(-20);
+                        }
+                        self.image_size = Some(size);
+                    }
+                    fw_read(&path, self.offset as usize, &mut self.buf[..want])?
+                }
+            };
             if n != want {
                 return Err(-20);
             }
@@ -249,6 +294,7 @@ impl Load {
             if self.offset >= filesz {
                 self.seg += 1;
                 self.file = None;
+                self.image_size = None;
                 self.offset = 0;
             }
         }
