@@ -197,6 +197,8 @@ impl Daemon {
             if !self.jack_probed {
                 self.jack_probed = true;
                 let r = adsp::audio(0, 0);
+                // 2: the board's codec is on SLIMbus (the OnePlus 6T, kernel fajita_audio.cpp): SLIMBUS_0 ports
+                a.apr.slim = r == 2;
                 dprintln!("[audiod] audio: codecs probed for the jack -> {}", r);
             }
             let j = adsp::audio(8, 0);

@@ -99,6 +99,13 @@ pub const HPH: (u16, u16, u32) = (0x89, 0x102e, 0x10f);
 const MCLK: (u16, u16, u32) = (0x33, 0, 0x305);
 /// The headset's mic (A8): INT3 MI2S TX (port 0x1035, bit clock 0x112), the same I2S format; the DTB's dai 0x90.
 pub const HSMIC: (u16, u16, u32) = (0x90, 0x1035, 0x112);
+/// The OnePlus 6T (docs fajita.md OP12d): the WCD9340 on SLIMbus. SLIMBUS_0_RX (the earpiece, the codec's RX0 port
+/// on channel 144) and SLIMBUS_0_TX (the handset mic, the codec's TX7 on channel 135), 48 kHz 16-bit mono; the
+/// tokens are ours. Linux q6afe/q6afe-dai and the OnePlus voice routing (SLIM_0_RX/TX for VoiceMMode1) facts.
+pub const SLIM_RX: (u16, u16, u32) = (0x40, 0x4000, 0);
+pub const SLIM_TX: (u16, u16, u32) = (0x41, 0x4001, 0);
+pub const SLIM_RX_CH: u8 = 144;
+pub const SLIM_TX_CH: u8 = 128 + 7;
 const I2S_BCLK_HZ: u32 = 1_536_000;
 const MCLK_HZ: u32 = 9_600_000;
 const BCLK_HZ: u32 = 6_144_000; // 48 kHz x 8 slots x 16 bits
@@ -275,14 +282,27 @@ pub fn afe_slot_map(port: (u16, u16, u32)) -> Vec<u8> {
 
 /// AFE loopback (Dev tools' audio test): the mic's TX port fed straight to the amps' RX port, routing mode default.
 /// Ids from Android's msm q6afe (AFE_MODULE_LOOPBACK, AFE_PARAM_ID_LOOPBACK_CONFIG v1): not seen in a capture yet.
-pub fn afe_loopback(on: bool) -> Vec<u8> {
+pub fn afe_loopback(on: bool, mic: (u16, u16, u32), spk: (u16, u16, u32)) -> Vec<u8> {
     let mut d = Vec::new();
     le32(&mut d, 1);
-    le16(&mut d, SPK.1);
+    le16(&mut d, spk.1);
     le16(&mut d, 1);
     le16(&mut d, on as u16);
     le16(&mut d, 0);
-    afe_port_param(MIC, 0x0001_0205, 0x0001_020b, &d)
+    afe_port_param(mic, 0x0001_0205, 0x0001_020b, &d)
+}
+
+/// A SLIMbus port's config (AFE_PARAM_ID_SLIMBUS_CONFIG, module AUDIO_DEV_INTERFACE): minor 1, device 1 (0), 16-bit,
+/// format 0, one channel on shared channel `ch`, 48 kHz (24 bytes, Linux q6afe facts)
+pub fn afe_slim_config(port: (u16, u16, u32), ch: u8) -> Vec<u8> {
+    let mut d = Vec::new();
+    le32(&mut d, 1);
+    for x in [0u16, 16, 0, 1] {
+        le16(&mut d, x);
+    }
+    d.extend_from_slice(&[ch, 0, 0, 0, 0, 0, 0, 0]);
+    le32(&mut d, 48_000);
+    afe_port_param(port, 0x0001_020c, 0x0001_0212, &d)
 }
 
 pub fn afe_start(port: (u16, u16, u32), on: bool) -> Vec<u8> {
@@ -313,12 +333,12 @@ pub fn mvm_create() -> Vec<u8> {
     voice(SVC_MVM, 0, MVM_CREATE_PASSIVE, &name)
 }
 
-pub fn cvp_create() -> Vec<u8> {
+pub fn cvp_create(mic: u16, spk: u16) -> Vec<u8> {
     let mut pl = Vec::new();
     le16(&mut pl, 2); // RX and TX
-    le16(&mut pl, MIC.1);
+    le16(&mut pl, mic);
     le32(&mut pl, TOPOLOGY.0);
-    le16(&mut pl, SPK.1);
+    le16(&mut pl, spk);
     le32(&mut pl, TOPOLOGY.1);
     le32(&mut pl, 0x0001_135e); // no network calibration
     le32(&mut pl, 0x0001_0f7c); // echo cancellation, internal mixing
@@ -327,12 +347,17 @@ pub fn cvp_create() -> Vec<u8> {
     voice(SVC_CVP, 0, CVP_CREATE_V3, &pl)
 }
 
-/// CVP set-param (module CVD generic): channel info or endpoint media format, RX (2 ch FL FR) or TX (1 ch FC)
-pub fn cvp_param(handle: u16, tx: bool, media: bool) -> Vec<u8> {
-    let (ch, map): (u16, &[u8]) = if tx { (1, &[3]) } else { (2, &[1, 2]) };
+/// CVP set-param (module CVD generic): channel info or endpoint media format, RX (2 ch FL FR; 1 ch FC on a mono
+/// SLIMbus earpiece) or TX (1 ch FC)
+pub fn cvp_param(handle: u16, tx: bool, media: bool, mic: u16, spk: u16, rx_mono: bool) -> Vec<u8> {
+    let (ch, map): (u16, &[u8]) = if tx || rx_mono {
+        (1, &[3])
+    } else {
+        (2, &[1, 2])
+    };
     let mut d = Vec::new();
     let id = if media {
-        le32(&mut d, if tx { MIC.1 } else { SPK.1 } as u32);
+        le32(&mut d, if tx { mic } else { spk } as u32);
         le16(&mut d, ch);
         le16(&mut d, 16);
         le32(&mut d, 48_000);
@@ -392,6 +417,8 @@ enum Cmd {
     /// a clock at a frequency (the jack's MCLK and bit clock), on or off
     ClockHz((u16, u16, u32), u32, bool),
     I2sConfig((u16, u16, u32)),
+    /// a SLIMbus port's config on its shared channel (the 6T)
+    SlimConfig((u16, u16, u32), u8),
     AsmOpenRead,
     AsmEncCfg,
     AdmOpenTx,
@@ -476,6 +503,9 @@ pub struct Audio {
     pub headset: bool,
     /// the running duplex path records from the headset's mic
     headset_is: bool,
+    /// the board's codec is on SLIMbus (the OnePlus 6T; the daemon sets it from the kernel's probe): the earpiece
+    /// and mic are SLIMBUS_0_RX/TX, no TDM clocks or slot maps
+    pub slim: bool,
 }
 
 impl Audio {
@@ -531,13 +561,36 @@ impl Audio {
         if matches!(self.is, Mode::Media | Mode::Duplex) && self.jack_is {
             HPH
         } else {
-            SPK
+            self.spk()
         }
+    }
+
+    /// The board's speaker-side port (the Pixel's amps on TDM; the 6T's earpiece on SLIMbus) and its mic port
+    fn spk(&self) -> (u16, u16, u32) {
+        if self.slim { SLIM_RX } else { SPK }
+    }
+    fn mic(&self) -> (u16, u16, u32) {
+        if self.slim { SLIM_TX } else { MIC }
+    }
+
+    /// A port's set-up before its start: the TDM clock, config and slot map, or the SLIMbus config
+    fn port_up(&self, p: (u16, u16, u32), with_clock: bool) -> Vec<Cmd> {
+        use Cmd::*;
+        if self.slim {
+            let ch = if p == SLIM_TX { SLIM_TX_CH } else { SLIM_RX_CH };
+            return alloc::vec![SlimConfig(p, ch), Port(p, true)];
+        }
+        let mut q = Vec::new();
+        if with_clock {
+            q.push(Clock(p));
+        }
+        q.extend([TdmConfig(p), SlotMap(p), Port(p, true)]);
+        q
     }
 
     /// The port recordings come from: the headset's mic while the running duplex path uses it, else the DMIC.
     fn mic_port(&self) -> (u16, u16, u32) {
-        if self.headset_is { HSMIC } else { MIC }
+        if self.headset_is { HSMIC } else { self.mic() }
     }
 
     /// The running duplex path records from the headset's mic.
@@ -745,14 +798,17 @@ impl Audio {
     /// the amps' PLL locks to the speaker port's bit clock); the test with both ports, the codecs, then the loopback.
     fn begin(&mut self, m: Mode) {
         use Cmd::*;
-        let ports = [
-            Clock(MIC),
-            TdmConfig(MIC),
-            SlotMap(MIC),
-            Port(MIC, true),
-            Clock(SPK),
-        ];
-        let spk = [TdmConfig(SPK), SlotMap(SPK), Port(SPK, true), Codecs(true)];
+        // the mic's port, then the speaker's clock early (the Pixel's amps lock to it); the speaker's port last
+        let (mic, spk_port) = (self.mic(), self.spk());
+        let mut ports = self.port_up(mic, true);
+        let mut spk = Vec::new();
+        if self.slim {
+            spk = self.port_up(spk_port, false);
+        } else {
+            ports.push(Clock(SPK));
+            spk.extend([TdmConfig(SPK), SlotMap(SPK), Port(SPK, true)]);
+        }
+        spk.push(Codecs(true));
         let mut q = alloc::vec![CoreReady];
         q.extend(ports);
         match m {
@@ -770,19 +826,16 @@ impl Audio {
                     Attach(true),
                     Voice(true),
                 ]);
-                q.extend(spk);
+                q.extend(spk.iter().cloned());
             }
             Mode::Test => {
-                q.extend(spk);
+                q.extend(spk.iter().cloned());
                 q.push(Loopback(true));
             }
             Mode::Ring => {
-                q = alloc::vec![
-                    CoreReady,
-                    Clock(SPK),
-                    TdmConfig(SPK),
-                    SlotMap(SPK),
-                    Port(SPK, true),
+                q = alloc::vec![CoreReady];
+                q.extend(self.port_up(spk_port, true));
+                q.extend([
                     AsmMap,
                     AsmOpen,
                     AsmFormat,
@@ -791,8 +844,8 @@ impl Audio {
                     Codecs(true),
                     AsmRun,
                     Publish,
-                    AsmWrite
-                ];
+                    AsmWrite,
+                ]);
                 if self.pcm_phys == 0 {
                     self.broken = true;
                 }
@@ -811,7 +864,7 @@ impl Audio {
                     ]);
                 } else if m == Mode::Duplex {
                     // the mic's port first, as a call
-                    q.extend([Clock(MIC), TdmConfig(MIC), SlotMap(MIC), Port(MIC, true)]);
+                    q.extend(self.port_up(mic, true));
                 }
                 if self.jack {
                     if !self.headset_is {
@@ -823,7 +876,7 @@ impl Audio {
                         Port(HPH, true),
                     ]);
                 } else {
-                    q.extend([Clock(SPK), TdmConfig(SPK), SlotMap(SPK), Port(SPK, true)]);
+                    q.extend(self.port_up(spk_port, true));
                 }
                 q.extend([AsmMap, AsmOpen, AsmFormat, AdmOpen, AdmRoute]);
                 if m == Mode::Duplex {
@@ -854,11 +907,11 @@ impl Audio {
             Mode::Call => {
                 q.extend([
                     Codecs(false),
-                    Port(MIC, false),
+                    Port(self.mic(), false),
                     Voice(false),
                     Attach(false),
                     CvpEnable(false),
-                    Port(SPK, false),
+                    Port(self.spk(), false),
                 ]);
                 if self.mvm != 0 {
                     q.push(Destroy(SVC_MVM));
@@ -872,8 +925,8 @@ impl Audio {
             Mode::Test => q.extend([
                 Loopback(false),
                 Codecs(false),
-                Port(SPK, false),
-                Port(MIC, false),
+                Port(self.spk(), false),
+                Port(self.mic(), false),
             ]),
             Mode::Media | Mode::Duplex => {
                 let duplex = self.is == Mode::Duplex;
@@ -893,7 +946,7 @@ impl Audio {
                 if self.jack_is {
                     q.extend([Port(HPH, false), ClockHz(HPH, I2S_BCLK_HZ, false)]);
                 } else {
-                    q.push(Port(SPK, false));
+                    q.push(Port(self.spk(), false));
                 }
                 if duplex {
                     q.push(Port(self.mic_port(), false));
@@ -911,7 +964,7 @@ impl Audio {
                 AsmUnmap,
                 AdmClose,
                 Codecs(false),
-                Port(SPK, false),
+                Port(self.spk(), false),
             ]),
             Mode::Off => {}
         }
@@ -940,8 +993,10 @@ impl Audio {
             Port(p, on) => afe_start(p, on),
             MvmCreate => mvm_create(),
             DualControl => voice(SVC_MVM, self.mvm, MVM_DUAL_CONTROL, &[1]),
-            CvpCreate => cvp_create(),
-            CvpParam(tx, media) => cvp_param(self.cvp, tx, media),
+            CvpCreate => cvp_create(self.mic().1, self.spk().1),
+            CvpParam(tx, media) => {
+                cvp_param(self.cvp, tx, media, self.mic().1, self.spk().1, self.slim)
+            }
             TopologyCommit => voice(SVC_CVP, self.cvp, CVP_TOPOLOGY_COMMIT, &[]),
             CvpEnable(on) => voice(
                 SVC_CVP,
@@ -967,7 +1022,8 @@ impl Audio {
                 DESTROY_SESSION,
                 &[],
             ),
-            Loopback(on) => afe_loopback(on),
+            Loopback(on) => afe_loopback(on, self.mic(), self.spk()),
+            SlimConfig(p, ch) => afe_slim_config(p, ch),
             AsmMap => {
                 let mut v = Vec::new();
                 v.extend_from_slice(&3u16.to_le_bytes());
@@ -1493,14 +1549,14 @@ mod tests {
             )
         );
         assert_eq!(
-            cvp_create(),
+            cvp_create(MIC.1, SPK.1),
             hex(
                 "50 02 40 00 0b 05 06 00 0b 04 00 00 00 00 00 00 69 31 01 00 02 00 01 90 71 0f 01 00 10 90 77 0f \
                  01 00 5e 13 01 00 7c 0f 01 00 ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
             )
         );
         assert_eq!(
-            cvp_param(0xbbbb, false, true),
+            cvp_param(0xbbbb, false, true, MIC.1, SPK.1, false),
             hex(
                 "50 02 44 00 0b 05 06 00 0b 04 bb bb 00 00 00 00 3d 13 01 00 00 00 00 00 00 00 00 00 00 00 00 00 \
                  20 00 00 00 6e 31 01 00 54 32 01 00 14 00 00 00 10 90 00 00 02 00 10 00 80 bb 00 00 01 02 00 00 \
@@ -1508,7 +1564,7 @@ mod tests {
             )
         );
         assert_eq!(
-            cvp_param(0xbbbb, true, false),
+            cvp_param(0xbbbb, true, false, MIC.1, SPK.1, false),
             hex(
                 "50 02 40 00 0b 05 06 00 0b 04 bb bb 00 00 00 00 3d 13 01 00 00 00 00 00 00 00 00 00 00 00 00 00 \
                  1c 00 00 00 6e 31 01 00 8e 32 01 00 10 00 00 00 01 00 00 00 10 00 00 00 03 00 00 00 00 00 00 00"
@@ -1609,7 +1665,7 @@ mod tests {
     #[test]
     fn the_loopback_test_starts_and_stops() {
         assert_eq!(
-            afe_loopback(true),
+            afe_loopback(true, MIC, SPK),
             hex(
                 "50 02 3c 00 04 05 00 00 04 04 00 00 19 00 00 00 ef 00 01 00 01 90 18 00 00 00 00 00 00 00 00 00 \
                  00 00 00 00 05 02 01 00 0b 02 01 00 0c 00 00 00 01 00 00 00 10 90 01 00 01 00 00 00"
@@ -2257,5 +2313,44 @@ mod tests {
         );
         assert!(at(&afe_clock_hz(MCLK, MCLK_HZ, false)) < at(&afe_start(MIC, true)));
         assert!(a.running() && !a.headset_is());
+    }
+
+    #[test]
+    fn the_slimbus_board_uses_slimbus_ports_without_tdm_clocks() {
+        let mut a = Audio {
+            slim: true,
+            ..Default::default()
+        };
+        a.set(Mode::Call);
+        let sent = run_packets(&mut a, 0);
+        let ops: Vec<u32> = sent.iter().map(|p| opcode(p)).collect();
+        // no TDM clock, config or slot map: the SLIMbus config, then the port's start, mic first, earpiece last
+        assert!(!sent.contains(&afe_clock(SLIM_TX, true)));
+        assert!(!sent.contains(&afe_clock(SPK, true)));
+        let tx = sent
+            .iter()
+            .position(|p| *p == afe_slim_config(SLIM_TX, SLIM_TX_CH))
+            .unwrap();
+        let tx_on = sent
+            .iter()
+            .position(|p| *p == afe_start(SLIM_TX, true))
+            .unwrap();
+        let rx = sent
+            .iter()
+            .position(|p| *p == afe_slim_config(SLIM_RX, SLIM_RX_CH))
+            .unwrap();
+        let rx_on = sent
+            .iter()
+            .position(|p| *p == afe_start(SLIM_RX, true))
+            .unwrap();
+        assert!(tx < tx_on && tx_on < rx && rx < rx_on);
+        assert!(sent.contains(&cvp_create(0x4001, 0x4000)));
+        assert!(ops.contains(&AFE_SET_PARAM_V2));
+        // the config's payload: port, size 36, module, param, size 24, then the 24 bytes
+        let c = afe_slim_config(SLIM_RX, SLIM_RX_CH);
+        let d = &c[c.len() - 24..];
+        assert_eq!(&d[..12], &[1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0]);
+        assert_eq!(d[12], 144);
+        assert_eq!(&d[20..], &48_000u32.to_le_bytes());
     }
 }
