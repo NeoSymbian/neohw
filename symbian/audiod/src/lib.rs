@@ -66,6 +66,7 @@ impl Daemon {
             }
         }
         (a.muted, a.speaker, a.volume) = (i.muted, i.speaker, i.volume);
+        a.apr.speaker = i.speaker; // the 6T moves a call between its earpiece and loudspeaker ports
         let test = match i.test {
             1 if !i.call => Some(true),
             2 if !i.call => Some(false),

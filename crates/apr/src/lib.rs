@@ -104,6 +104,9 @@ pub const HSMIC: (u16, u16, u32) = (0x90, 0x1035, 0x112);
 /// tokens are ours. Linux q6afe/q6afe-dai and the OnePlus voice routing (SLIM_0_RX/TX for VoiceMMode1) facts.
 pub const SLIM_RX: (u16, u16, u32) = (0x40, 0x4000, 0);
 pub const SLIM_TX: (u16, u16, u32) = (0x41, 0x4001, 0);
+/// The 6T's loudspeaker (OP12e): the TFA9894 on QUATERNARY_MI2S_RX (port 0x1006, its bit clock QUAD_MI2S_IBIT 0x106),
+/// on the SD1 line (the live DT's rx-lines 0x2), the ADSP the I2S master
+pub const QUAT: (u16, u16, u32) = (0x42, 0x1006, 0x106);
 pub const SLIM_RX_CH: u8 = 144;
 pub const SLIM_TX_CH: u8 = 128 + 7;
 const I2S_BCLK_HZ: u32 = 1_536_000;
@@ -234,9 +237,14 @@ pub fn afe_clock_hz(port: (u16, u16, u32), hz: u32, on: bool) -> Vec<u8> {
 /// AFE I2S config: 16 bits, SD0, stereo, word select from the ADSP, 48 kHz, PCM; padded to the port-config union
 /// (36 bytes) as Linux.
 pub fn afe_i2s_config(port: (u16, u16, u32)) -> Vec<u8> {
+    afe_i2s_config_line(port, 1)
+}
+
+/// The same on data line `sd` (1 = SD0, 2 = SD1, ...: AFE_PORT_I2S_SDn)
+pub fn afe_i2s_config_line(port: (u16, u16, u32), sd: u16) -> Vec<u8> {
     let mut d = Vec::new();
     le32(&mut d, 1);
-    for x in [16u16, 1, 1, 1] {
+    for x in [16u16, sd, 1, 1] {
         le16(&mut d, x);
     }
     le32(&mut d, 48_000);
@@ -504,8 +512,13 @@ pub struct Audio {
     /// the running duplex path records from the headset's mic
     headset_is: bool,
     /// the board's codec is on SLIMbus (the OnePlus 6T; the daemon sets it from the kernel's probe): the earpiece
-    /// and mic are SLIMBUS_0_RX/TX, no TDM clocks or slot maps
+    /// and mic are SLIMBUS_0_RX/TX, no TDM clocks or slot maps; the loudspeaker is QUAT MI2S
     pub slim: bool,
+    /// the call's Speaker button (the daemon sets it): on the 6T the speaker is another port, so a change restarts
+    /// the call's path there
+    pub speaker: bool,
+    /// the running path plays on the 6T's loudspeaker (not its earpiece)
+    speaker_is: bool,
 }
 
 impl Audio {
@@ -567,7 +580,24 @@ impl Audio {
 
     /// The board's speaker-side port (the Pixel's amps on TDM; the 6T's earpiece on SLIMbus) and its mic port
     fn spk(&self) -> (u16, u16, u32) {
-        if self.slim { SLIM_RX } else { SPK }
+        match (self.slim, self.speaker_is) {
+            (false, _) => SPK,
+            (true, false) => SLIM_RX,
+            (true, true) => QUAT,
+        }
+    }
+
+    /// The 6T's route for the kernel (HAL Audio op 1): 1 the loudspeaker (else the earpiece), | 0x100 the mic's path
+    /// too (a call, the test, recording); None on other boards
+    pub fn slim_route(&self) -> Option<u32> {
+        self.slim.then(|| {
+            self.speaker_is as u32
+                | if matches!(self.is, Mode::Call | Mode::Test | Mode::Duplex) {
+                    0x100
+                } else {
+                    0
+                }
+        })
     }
     fn mic(&self) -> (u16, u16, u32) {
         if self.slim { SLIM_TX } else { MIC }
@@ -576,6 +606,9 @@ impl Audio {
     /// A port's set-up before its start: the TDM clock, config and slot map, or the SLIMbus config
     fn port_up(&self, p: (u16, u16, u32), with_clock: bool) -> Vec<Cmd> {
         use Cmd::*;
+        if p == QUAT {
+            return alloc::vec![ClockHz(p, I2S_BCLK_HZ, true), I2sConfig(p), Port(p, true)];
+        }
         if self.slim {
             let ch = if p == SLIM_TX { SLIM_TX_CH } else { SLIM_RX_CH };
             return alloc::vec![SlimConfig(p, ch), Port(p, true)];
@@ -798,6 +831,8 @@ impl Audio {
     /// the amps' PLL locks to the speaker port's bit clock); the test with both ports, the codecs, then the loopback.
     fn begin(&mut self, m: Mode) {
         use Cmd::*;
+        // the 6T: a call plays where its Speaker button says, everything else on the loudspeaker
+        self.speaker_is = self.slim && (m != Mode::Call || self.speaker);
         // the mic's port, then the speaker's clock early (the Pixel's amps lock to it); the speaker's port last
         let (mic, spk_port) = (self.mic(), self.spk());
         let mut ports = self.port_up(mic, true);
@@ -968,6 +1003,10 @@ impl Audio {
             ]),
             Mode::Off => {}
         }
+        // the 6T's loudspeaker port: its bit clock goes off after the port (Linux sdm845.c's order)
+        if let Some(k) = q.iter().position(|c| *c == Port(QUAT, false)) {
+            q.insert(k + 1, ClockHz(QUAT, I2S_BCLK_HZ, false));
+        }
         self.queue = q;
         self.reset_queue();
         self.is = Mode::Off;
@@ -994,9 +1033,14 @@ impl Audio {
             MvmCreate => mvm_create(),
             DualControl => voice(SVC_MVM, self.mvm, MVM_DUAL_CONTROL, &[1]),
             CvpCreate => cvp_create(self.mic().1, self.spk().1),
-            CvpParam(tx, media) => {
-                cvp_param(self.cvp, tx, media, self.mic().1, self.spk().1, self.slim)
-            }
+            CvpParam(tx, media) => cvp_param(
+                self.cvp,
+                tx,
+                media,
+                self.mic().1,
+                self.spk().1,
+                self.slim && !self.speaker_is,
+            ),
             TopologyCommit => voice(SVC_CVP, self.cvp, CVP_TOPOLOGY_COMMIT, &[]),
             CvpEnable(on) => voice(
                 SVC_CVP,
@@ -1179,6 +1223,7 @@ impl Audio {
                 &[],
             ),
             ClockHz(p, hz, on) => afe_clock_hz(p, hz, on),
+            I2sConfig(p) if p == QUAT => afe_i2s_config_line(p, 2),
             I2sConfig(p) => afe_i2s_config(p),
             Codecs(_) | Publish => Vec::new(),
         }
@@ -1208,7 +1253,8 @@ impl Audio {
         }
         // headphones in or out while media runs: stop it, and it starts again on the other port
         let replug = matches!(self.is, Mode::Media | Mode::Duplex) && self.jack != self.jack_is
-            || self.is == Mode::Duplex && (self.jack && self.headset) != self.headset_is;
+            || self.is == Mode::Duplex && (self.jack && self.headset) != self.headset_is
+            || self.slim && self.is == Mode::Call && self.speaker != self.speaker_is;
         if self.idle() && (self.want != self.is || replug) {
             if self.is == Mode::Off {
                 log(format_args!("apr: starting {:?}", self.want));
@@ -2352,5 +2398,64 @@ mod tests {
         assert_eq!(&d[..12], &[1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0]);
         assert_eq!(d[12], 144);
         assert_eq!(&d[20..], &48_000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn the_6t_rings_on_its_loudspeaker_and_a_call_moves_there_on_speaker() {
+        let mut a = Audio {
+            slim: true,
+            pcm_phys: 0x1000,
+            ..Default::default()
+        };
+        a.set(Mode::Ring);
+        let sent = run_packets(&mut a, 0);
+        let clk = sent
+            .iter()
+            .position(|p| *p == afe_clock_hz(QUAT, I2S_BCLK_HZ, true))
+            .unwrap();
+        let cfg = sent
+            .iter()
+            .position(|p| *p == afe_i2s_config_line(QUAT, 2))
+            .unwrap();
+        let on = sent
+            .iter()
+            .position(|p| *p == afe_start(QUAT, true))
+            .unwrap();
+        assert!(clk < cfg && cfg < on);
+        assert_eq!(a.slim_route(), Some(1));
+        // a call starts on the earpiece; the Speaker button restarts it on the loudspeaker
+        let mut c = Audio {
+            slim: true,
+            ..Default::default()
+        };
+        c.set(Mode::Call);
+        let sent = run_packets(&mut c, 0);
+        assert!(sent.contains(&afe_start(SLIM_RX, true)));
+        assert_eq!(c.slim_route(), Some(0x100));
+        c.speaker = true;
+        let sent = run_packets(&mut c, 10_000);
+        let rx_off = sent
+            .iter()
+            .position(|p| *p == afe_start(SLIM_RX, false))
+            .unwrap();
+        let quat_on = sent
+            .iter()
+            .position(|p| *p == afe_start(QUAT, true))
+            .unwrap();
+        assert!(rx_off < quat_on);
+        assert!(sent.contains(&cvp_create(0x4001, 0x1006)));
+        assert_eq!(c.slim_route(), Some(0x101));
+        // and back: the loudspeaker's port and then its clock go off
+        c.speaker = false;
+        let sent = run_packets(&mut c, 20_000);
+        let off = sent
+            .iter()
+            .position(|p| *p == afe_start(QUAT, false))
+            .unwrap();
+        let clk_off = sent
+            .iter()
+            .position(|p| *p == afe_clock_hz(QUAT, I2S_BCLK_HZ, false))
+            .unwrap();
+        assert!(off < clk_off);
     }
 }

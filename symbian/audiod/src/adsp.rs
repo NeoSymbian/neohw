@@ -455,6 +455,9 @@ impl CallAudio {
     /// The route the codecs take (the kernel's: 0 earpiece, 1 both amps, 2 bottom): the test's while the test
     /// runs, the ringtone's loudspeaker, media's own, else the call's Speaker button.
     pub fn route(&self) -> u32 {
+        if let Some(r) = self.apr.slim_route() {
+            return r; // the 6T: earpiece or loudspeaker by port, and whether the mic's path runs
+        }
         match self.apr.is() {
             Mode::Test => self.test.unwrap_or(true) as u32,
             Mode::Ring => 1,
