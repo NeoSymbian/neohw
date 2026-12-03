@@ -587,6 +587,11 @@ impl Audio {
         }
     }
 
+    /// The running path plays on the 6T's loudspeaker: its PCM must be capped (no amp protection, OP12e)
+    pub fn speaker_capped(&self) -> bool {
+        self.slim && self.speaker_is
+    }
+
     /// The 6T's route for the kernel (HAL Audio op 1): 1 the loudspeaker (else the earpiece), | 0x100 the mic's path
     /// too (a call, the test, recording); None on other boards
     pub fn slim_route(&self) -> Option<u32> {
