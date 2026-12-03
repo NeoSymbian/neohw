@@ -42,6 +42,9 @@ pub const HAPTIC: i32 = 0x4e27;
 /// QRTR send to the modem, one attempt and no waiting (kernel `Glink_TrySend`): KErrNotReady with no fitting
 /// receive intent (the kernel asked for one), KErrOverflow with no FIFO space; HWHUB's TFTP window retries it
 pub const TRY_SEND: i32 = 0x4e28;
+/// start the kernel's SLIMbus satellite controller once the ADSP powered the bus (OnePlus 6T, kernel
+/// `qcom_slim_ngd.cpp`, OP12c); asynchronous; KErrNotSupported on boards without one
+pub const SLIM_START: i32 = 0x4e2a; // 0x4e29 is the kernel's ENeoHalCpuBoost
 /// PartRead's index of vendor_a (the IPA firmware, read-only through ext4ro)
 const VENDOR: u32 = 4;
 const SECTOR: u64 = 512;

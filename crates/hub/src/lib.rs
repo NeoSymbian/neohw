@@ -13,6 +13,7 @@ pub mod locator;
 pub mod recovery;
 pub mod rmtfs;
 pub mod schedule;
+pub mod slim;
 pub mod ssctl;
 pub mod tftp;
 /// What the router needs from the system.
@@ -36,6 +37,10 @@ pub trait Platform {
     fn fw_read(&mut self, _path: &str, _offset: usize, _buf: &mut [u8]) -> Result<usize, i32> {
         Err(-5)
     }
+    /// The ADSP powered the audio SLIMbus up: start the kernel's satellite controller (HAL SlimStart, OP12c).
+    fn slim_start(&mut self) -> Result<(), i32> {
+        Err(-5)
+    }
     /// The wall clock, UTC Unix milliseconds, for the call log; 0 = unknown.
     fn utc_ms(&mut self) -> i64 {
         0
@@ -50,6 +55,8 @@ const TFTP_PORT: u32 = 0x12;
 const IPA_PORT: u32 = 0x13;
 /// our SSCTL client port (the "subsystem up" events, ssctl.rs)
 const SSCTL_PORT: u32 = 0x25;
+/// our client port for the ADSP's SLIMbus service (slim.rs)
+const SLIM_PORT: u32 = 0x29;
 const FIRST_TRANSFER_PORT: u32 = 0x100;
 /// (service, version, instance, our port); the IPA server is announced only once the kernel runs IPA
 const SERVICES: [(u32, u32, u32, u32); 4] = [
@@ -103,6 +110,10 @@ pub struct Router {
     /// the SSCTL servers (node, port): the modem's, the ADSP's
     ssctl: [Option<(u32, u32)>; 2],
     ssctl_txn: u16,
+    /// the ADSP's SLIMbus server (node, port), our last request (txn, id), and whether the bus is up
+    slim: Option<(u32, u32)>,
+    slim_req: (u16, u16),
+    slim_up: bool,
     /// a graceful modem shutdown asked over SSCTL: (transaction, answered, ready indication seen)
     shutdown: Option<(u16, bool, bool)>,
     /// essential packets the transport refused, sent again by `tick` in order
@@ -168,6 +179,9 @@ impl Router {
             hello_seen: Vec::new(),
             ssctl: [None; 2],
             ssctl_txn: 0,
+            slim: None,
+            slim_req: (0, 0),
+            slim_up: false,
             shutdown: None,
             outbox: Vec::new(),
             outbox_at: 0,
@@ -431,6 +445,11 @@ impl Router {
                 if service == ssctl::SERVICE {
                     self.ssctl_up(p, s);
                 }
+                if service == slim::SERVICE && node != MODEM_NODE {
+                    self.slim = Some((node, port));
+                    self.slim_up = false;
+                    self.slim_request(p, slim::SELECT_INSTANCE);
+                }
                 p.log(format_args!(
                     "qrtr: server {service} v{} i{} at {node}:{port}",
                     instance & 0xff,
@@ -637,6 +656,7 @@ impl Router {
             0x24 if self.ipa_client.as_ref().is_some_and(|c| c.dst == from) => {
                 self.ipa_response(p, payload);
             }
+            SLIM_PORT if self.slim == Some(from) => self.slim_response(p, payload),
             port if self.bindings.iter().any(|b| b.1 == port) => {
                 self.events.push(Event::Packet {
                     src: from,
@@ -833,6 +853,47 @@ impl Router {
             self.ipa_init_due = !self.init_driver(p);
         }
     }
+    /// One request to the ADSP's SLIMbus service: SELECT_INSTANCE, then POWER (slim.rs).
+    fn slim_request(&mut self, p: &mut dyn Platform, id: u16) {
+        let Some(dst) = self.slim else {
+            return;
+        };
+        let txn = self.slim_req.0.wrapping_add(1).max(1);
+        self.slim_req = (txn, id);
+        let mut b = qmi::Builder::new(qmi::REQUEST, txn, id);
+        if id == slim::SELECT_INSTANCE {
+            for (t, v) in slim::select_tlvs() {
+                b = b.tlv(t, &v);
+            }
+        } else {
+            for (t, v) in slim::power_tlvs() {
+                b = b.tlv(t, &v);
+            }
+        }
+        self.send_must(p, qrtr::TYPE_DATA, SLIM_PORT, dst, &b.finish());
+    }
+
+    fn slim_response(&mut self, p: &mut dyn Platform, payload: &[u8]) {
+        let Some(m) = qmi::Msg::parse(payload).filter(|m| m.ty == qmi::RESPONSE) else {
+            return;
+        };
+        if (m.txn, m.id) != self.slim_req {
+            return;
+        }
+        let r = m.result().unwrap_or(Err(u16::MAX));
+        p.log(format_args!("slim: the adsp took {:#x} -> {r:?}", m.id));
+        if r.is_err() {
+            return;
+        }
+        if m.id == slim::SELECT_INSTANCE {
+            self.slim_request(p, slim::POWER);
+        } else if m.id == slim::POWER && !self.slim_up {
+            self.slim_up = true;
+            let r = p.slim_start();
+            p.log(format_args!("slim: bus powered; kernel SlimStart -> {r:?}"));
+        }
+    }
+
     fn ipa_client_up(&mut self, p: &mut dyn Platform, s: Server) {
         if s.node == MODEM_NODE
             && (self.rmtfs.is_none() || !self.radio_enabled || self.radio_failed)

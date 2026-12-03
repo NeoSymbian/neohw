@@ -14,8 +14,8 @@ use hub::recovery::{self, StopProgress};
 use hub::{Platform, Router, ssctl};
 use hub_ipc::{Bus, Event, SessionQueue, Snapshot, access, op};
 use sys::{
-    BOOT, IPA_START, Io, PART_READ, RECV, RMTFS_MEM, RPROC_STATE, RPROC_STOP, SEND, STATE,
-    TRY_SEND, ext4_err, fs_size, fw_read, hal, hal_io, ipa_firmware, vendor_file,
+    BOOT, IPA_START, Io, PART_READ, RECV, RMTFS_MEM, RPROC_STATE, RPROC_STOP, SEND, SLIM_START,
+    STATE, TRY_SEND, ext4_err, fs_size, fw_read, hal, hal_io, ipa_firmware, vendor_file,
 };
 const NOT_READY: i32 = -18;
 /// a modem restarted this recently restarts again only after a crash (requests are logged and ignored)
@@ -127,6 +127,14 @@ impl Platform for Hal {
             // SAFETY: Only the daemon's one loop thread accesses the vendor cache.
             Some(p) => unsafe { vendor_file(p, |fs, f| Ok(fs_size(fs, f))) },
             None => fw_read(path, 0, &mut []),
+        }
+    }
+
+    fn slim_start(&mut self) -> Result<(), i32> {
+        // SAFETY: SLIM_START takes no arguments or buffers.
+        match unsafe { hal(SLIM_START, core::ptr::null_mut(), core::ptr::null_mut()) } {
+            r if r < 0 => Err(r),
+            _ => Ok(()),
         }
     }
 
