@@ -590,7 +590,7 @@ impl Audio {
     /// The 6T's route for the kernel (HAL Audio op 1): 1 the loudspeaker (else the earpiece), | 0x100 the mic's path
     /// too (a call, the test, recording); None on other boards
     pub fn slim_route(&self) -> Option<u32> {
-        self.slim.then(|| {
+        self.slim.then_some({
             self.speaker_is as u32
                 | if matches!(self.is, Mode::Call | Mode::Test | Mode::Duplex) {
                     0x100
