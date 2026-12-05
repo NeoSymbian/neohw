@@ -148,10 +148,14 @@ impl CallAudio {
         const GAIN: [i32; 11] = [
             1036, 1464, 2068, 2920, 4125, 5827, 8231, 11627, 16423, 23198, 32767,
         ];
-        let gain = self
-            .apr
-            .jack_is()
-            .then(|| GAIN[usize::from(self.media_volume.min(10))]);
+        let v = GAIN[usize::from(self.media_volume.min(10))];
+        let gain = if self.apr.jack_is() {
+            Some(v)
+        } else if self.apr.speaker_capped() {
+            Some((v * SPEAKER_CAP) >> 15) // the 6T's amp has no volume of its own in DSP bypass
+        } else {
+            None
+        };
         while let Some(slot) = self.apr.media_slot() {
             fill(&mut pcm);
             if let Some(g) = gain {
@@ -219,7 +223,14 @@ impl CallAudio {
         if r < 0 {
             return Err(r);
         }
-        let pcm = ring_pcm(self.ring_tone, self.ring.volume);
+        let mut pcm = ring_pcm(self.ring_tone, self.ring.volume);
+        if self.apr.slim {
+            // the 6T rings on its loudspeaker, its amp unprotected: capped as media
+            for b in pcm.as_chunks_mut::<2>().0.iter_mut() {
+                let s = i32::from(i16::from_le_bytes(*b));
+                *b = (((s * SPEAKER_CAP) >> 15) as i16).to_le_bytes();
+            }
+        }
         // SAFETY: AUDIO_MEM copy-in reads the live PCM buffer for its stated byte length.
         let (r, _) = unsafe {
             hal_io(
@@ -455,6 +466,9 @@ impl CallAudio {
     /// The route the codecs take (the kernel's: 0 earpiece, 1 both amps, 2 bottom): the test's while the test
     /// runs, the ringtone's loudspeaker, media's own, else the call's Speaker button.
     pub fn route(&self) -> u32 {
+        if let Some(r) = self.apr.slim_route() {
+            return r; // the 6T: earpiece or loudspeaker by port, and whether the mic's path runs
+        }
         match self.apr.is() {
             Mode::Test => self.test.unwrap_or(true) as u32,
             Mode::Ring => 1,
@@ -467,6 +481,10 @@ impl CallAudio {
 
 /// (NeoAudio 1.1, Settings D6) The ring's PCM: a built-in tone, or the user's own sound from NEOSET's folder
 /// (`tones::file`), which must be exactly one period; a missing, short or long one rings with the built-in tone.
+/// The OnePlus 6T's loudspeaker runs its TFA9894 with the speaker-protection DSP bypassed (no calibration): every
+/// sample we send it is scaled to -20 dBFS (Q15 0.1) at most (the owner's cap, docs fajita.md OP12e)
+const SPEAKER_CAP: i32 = 3277;
+
 fn ring_pcm(tone: u8, volume: u8) -> Vec<u8> {
     use neoaudio::tones;
     let Some(path) = tones::file(tone) else {
