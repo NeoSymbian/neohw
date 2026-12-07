@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! NEONET.EXE (docs hardware/wifi.md W5): the phone's IP stack. It moves Ethernet frames between [`net::Stack`] and the Wi-Fi
-//! driver (kernel HAL WlanLink 0x4e1f: op 3 the link, op 8 a received frame, op 9 a frame to send, op 10 wait for
-//! either, docs hardware/wifi.md W7), gets an address
-//! by DHCP once the link is connected, and serves the NeoNet API ([`net::proto`]) to SYSSTART and apps. WIFID
-//! starts it at boot; a second copy finds the server name taken and exits.
+//! NEONET.EXE (docs hardware/wifi.md W5, modem.md C10): the phone's IP stack, one [`net::Stack`] per interface.
+//! - Wi-Fi: Ethernet frames over kernel HAL WlanLink 0x4e1f (op 3 the link, op 8 a received frame, op 9 a frame to
+//!   send, op 10 wait for either, W7), an IPv4 address by DHCP once the link is connected.
+//! - Cellular: bare IPv4/IPv6 packets over HAL CellLink 0x4e2b (the same ops 8-11), with the addresses MODEMD sends in
+//!   NeoNet CELL_LINK; its bytes are counted per month into `C:\private\e0004001\usage.bin` (NeoNet USAGE).
+//!
+//! It serves the NeoNet API ([`net::proto`], 1.2) to SYSSTART, apps and MODEMD. A new socket goes to Wi-Fi when it
+//! is up, else to the cellular link ([`net::route`]); its id says which, and it is aborted when that link goes.
+//! WIFID and MODEMD start it; a second copy finds the server name taken and exits.
 #![no_std]
 
 extern crate alloc;
@@ -12,6 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
@@ -23,10 +28,14 @@ use e32::sys::ui::hal_function;
 use e32::sys::{TPtr8, TRequestStatus};
 use e32::{dprintln, time};
 use net::proto::{
-    ENDPOINT_SIZE, MAX_IO, NAME, Status, VERSION_MAJOR, decode_endpoint, encode_endpoint, err, op,
+    ADDR_SIZE, Bearer, CELL_LINK_SIZE, CellLink, ENDPOINT6_SIZE, MAX_IO, MODEMD_SID, NAME, State,
+    Status, Status6, USAGE_SIZE, VERSION_MAJOR, decode_any_endpoint, encode_addr, encode_usage,
+    endpoint_for, err, family, op, split_port_arg,
 };
-use net::{Lookup, MAX_SOCKETS, QueryHandle, Stack};
+use net::usage::Usage;
+use net::{Iface, Lookup, MAX_SOCKETS, Query, Stack, route, socket_id, split_id};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
+use sys::cell_link;
 
 const GROUP_VARIANT: i32 = 1;
 const WLAN_LINK: i32 = 0x4e1f;
@@ -34,6 +43,8 @@ const PRNG: i32 = 0x4e23;
 /// WlanLink op 3's state byte for "connected" (kernel TLink ELinkConnected)
 const LINK_CONNECTED: u8 = 3;
 const ETH_MAX: usize = 1514;
+/// The largest IP packet CellLink moves, and the MTU when MODEMD gives none.
+const IP_MAX: usize = 1500;
 /// How often the link state is read.
 const LINK_POLL_MS: u64 = 200;
 /// How often the link is read while the kernel's op 10 tells us about link changes (a safety net only).
@@ -41,11 +52,16 @@ const LINK_POLL_EVENTS_MS: u64 = 1000;
 /// Frames are polled this often while linked only when the kernel has no op 10 (older kernels).
 const LINKED_POLL_MS: u64 = 2;
 const IDLE_POLL_MS: u64 = 200;
+/// The cellular count is written this often while it changes, and when the link goes down.
+const USAGE_FLUSH_MS: u64 = 5 * 60 * 1000;
+const USAGE_DIR: &str = "C:\\private\\e0004001\\";
+const USAGE_FILE: &str = "usage.bin";
 const KERR_ARGUMENT: i32 = -6;
 const KERR_NOT_READY: i32 = -18;
+const KERR_PATH_NOT_FOUND: i32 = -12;
 
-/// One WlanLink op: a2 = a TDes8 the kernel reads (`input`) or fills.
-fn link(op: usize, buf: &mut [u8], input: bool) -> Result<usize, i32> {
+/// One op of a link HAL (WlanLink or CellLink): a2 = a TDes8 the kernel reads (`input`) or fills.
+fn hal_link(hal: i32, op: usize, buf: &mut [u8], input: bool) -> Result<usize, i32> {
     let mut des = if input {
         TPtr8::new_full(buf)
     } else {
@@ -53,8 +69,13 @@ fn link(op: usize, buf: &mut [u8], input: bool) -> Result<usize, i32> {
     };
     let des_ptr: *mut u8 = (&mut des as *mut TPtr8).cast();
     // SAFETY: the kernel reads or writes the TDes8 within its length/max length; a1 is only a number.
-    let r = unsafe { hal_function(GROUP_VARIANT, WLAN_LINK, op as *mut u8, des_ptr) };
+    let r = unsafe { hal_function(GROUP_VARIANT, hal, op as *mut u8, des_ptr) };
     if r < 0 { Err(r) } else { Ok(des.len()) }
+}
+
+/// One WlanLink op.
+fn link(op: usize, buf: &mut [u8], input: bool) -> Result<usize, i32> {
+    hal_link(WLAN_LINK, op, buf, input)
 }
 
 /// The link: `Some(our MAC)` while connected.
@@ -76,10 +97,11 @@ fn seed() -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// WlanLink op 10 as a future: ready once a received frame waits or the link changed. If the kernel refuses to arm it
-/// (Wi-Fi not up yet: tried again whenever the loop wakes; an older kernel: never), it stays pending and
-/// [`LinkEvent::works`] says to poll instead.
+/// A link HAL's op 10 (WlanLink or CellLink) as a future: ready once a received frame waits or the link changed. If
+/// the kernel refuses to arm it (Wi-Fi not up yet: tried again whenever the loop wakes; an older kernel or one without
+/// the HAL: never), it stays pending and [`LinkEvent::works`] says to poll instead.
 struct LinkEvent {
+    hal: i32,
     armed: bool,
     /// The last arming's error (0: it took).
     refused: i32,
@@ -87,8 +109,9 @@ struct LinkEvent {
 }
 
 impl LinkEvent {
-    fn new() -> Self {
+    fn new(hal: i32) -> Self {
         Self {
+            hal,
             armed: false,
             refused: KERR_NOT_READY,
             status: TRequestStatus::pending(),
@@ -109,13 +132,13 @@ impl Future for LinkEvent {
         // and Drop cancels and waits).
         let this = unsafe { self.get_unchecked_mut() };
         if !this.armed {
-            if this.refused == KERR_ARGUMENT {
-                return Poll::Pending; // no op 10 in this kernel: the loop polls
+            if this.refused == KERR_ARGUMENT || this.refused == KERR_NOT_SUPPORTED {
+                return Poll::Pending; // no op 10 (or no such HAL) in this kernel: the loop polls
             }
             this.status = TRequestStatus::pending();
             let s: *mut u8 = (&mut this.status as *mut TRequestStatus).cast();
             // SAFETY: the kernel keeps `s` until it completes or op 11 cancels it, both before `status` goes away.
-            let r = unsafe { hal_function(GROUP_VARIANT, WLAN_LINK, 10 as *mut u8, s) };
+            let r = unsafe { hal_function(GROUP_VARIANT, this.hal, 10 as *mut u8, s) };
             if r < 0 {
                 this.refused = r;
                 return Poll::Pending;
@@ -138,7 +161,7 @@ impl Drop for LinkEvent {
             unsafe {
                 hal_function(
                     GROUP_VARIANT,
-                    WLAN_LINK,
+                    self.hal,
                     11 as *mut u8,
                     core::ptr::null_mut(),
                 )
@@ -210,13 +233,61 @@ impl phy::Device for Wlan {
     }
 }
 
-/// A request that waits for the network.
+/// The cellular link as a smoltcp device (bare IP packets, CellLink ops 8 and 9). Its bytes are counted here, once,
+/// for the usage count.
+struct Cell {
+    rx: [u8; IP_MAX],
+    mtu: usize,
+    dropped: u32,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+struct CellTx<'a>(&'a mut Cell);
+
+impl phy::TxToken for CellTx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut b = vec![0u8; len];
+        let r = f(&mut b);
+        match hal_link(sys::CELL_LINK, cell_link::WRITE, &mut b, true) {
+            Ok(_) => self.0.tx_bytes += len as u64,
+            Err(_) => self.0.dropped += 1, // the queue was full or the link went: TCP resends, DNS retries
+        }
+        r
+    }
+}
+
+impl phy::Device for Cell {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = CellTx<'a>;
+
+    fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Rx, CellTx<'_>)> {
+        let n = hal_link(sys::CELL_LINK, cell_link::READ, &mut self.rx, false).ok()?;
+        self.rx_bytes += n as u64;
+        let packet = self.rx[..n].to_vec();
+        Some((Rx(packet), CellTx(self)))
+    }
+
+    fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<CellTx<'_>> {
+        Some(CellTx(self))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ip;
+        c.max_transmission_unit = self.mtu;
+        c
+    }
+}
+
+/// A request that waits for the network. Socket ids are the client's ([`socket_id`]: they carry their interface).
 enum Wait {
-    Resolve(QueryHandle),
+    /// the lookup on that interface; `true`: a 1.2 client (an ADDR answer)
+    Resolve(Iface, Query, bool),
     Connect(usize),
     Send(usize, Vec<u8>),
     Recv(usize),
-    SendTo(usize, net::Endpoint, Vec<u8>),
+    SendTo(usize, SocketAddr, Vec<u8>),
     RecvFrom(usize),
     Accept(usize),
 }
@@ -229,26 +300,47 @@ struct Pending {
 
 struct Daemon {
     dev: Wlan,
-    /// Made when the link first comes up (its MAC is the station's).
+    /// Wi-Fi's stack, made when the link first comes up (its MAC is the station's).
     stack: Option<Stack>,
     linked: bool,
     next_link_ms: u64,
     /// The kernel's op 10 is armed: frames and link changes wake us, no polling.
     events: bool,
     shown: Status,
+    cdev: Cell,
+    /// The cellular stack, made at MODEMD's first CELL_LINK up.
+    cell: Option<Stack>,
+    /// CellLink's op 10 is armed.
+    cell_events: bool,
+    usage: Usage,
+    /// `usage.bin` could not be read (not just missing): never overwrite it in this run.
+    usage_frozen: bool,
+    usage_saved_ms: u64,
     pending: Vec<Pending>,
     /// The session that opened each socket id (0 = free).
-    owner: [u32; MAX_SOCKETS],
+    owner: [u32; 2 * MAX_SOCKETS],
     next_session: u32,
     scratch: Vec<u8>,
 }
 
+/// The stack of `iface` (borrowing only the two stack fields, so the rest of the daemon stays usable).
+fn pick<'a>(
+    wifi: &'a mut Option<Stack>,
+    cell: &'a mut Option<Stack>,
+    iface: Iface,
+) -> Option<&'a mut Stack> {
+    match iface {
+        Iface::WiFi => wifi.as_mut(),
+        Iface::Cell => cell.as_mut(),
+    }
+}
+
 impl Daemon {
-    /// Follow the link, move frames, answer what can be answered: the ms until the next pump.
+    /// Follow the links, move frames, answer what can be answered: the ms until the next pump.
     fn pump(&mut self, now: u64) -> u64 {
         if self.dev.looped.is_some() {
             if self.stack.is_none() {
-                let mut s = Stack::new(&mut self.dev, LOOP_MAC, seed(), now);
+                let mut s = Stack::new(&mut self.dev, Some(LOOP_MAC), seed(), now);
                 s.link_up();
                 s.set_static([127, 0, 0, 1], 8);
                 self.stack = Some(s);
@@ -269,7 +361,7 @@ impl Daemon {
                 match (mac, &mut self.stack) {
                     (Some(_), Some(s)) => s.link_up(),
                     (Some(mac), None) => {
-                        let mut s = Stack::new(&mut self.dev, mac, seed(), now);
+                        let mut s = Stack::new(&mut self.dev, Some(mac), seed(), now);
                         s.link_up();
                         self.stack = Some(s);
                     }
@@ -278,38 +370,136 @@ impl Daemon {
                 }
             }
         }
-        let Some(stack) = &mut self.stack else {
-            return IDLE_POLL_MS;
-        };
-        let delay = stack.poll(now, &mut self.dev);
-        let status = stack.status();
-        if status != self.shown {
-            self.shown = status;
-            let (ip, gw) = (status.ip, status.gateway);
-            dprintln!(
-                "[neonet] {:?}: {}.{}.{}.{}/{} gateway {}.{}.{}.{} ({} frames not sent)",
-                status.state,
-                ip[0],
-                ip[1],
-                ip[2],
-                ip[3],
-                status.prefix,
-                gw[0],
-                gw[1],
-                gw[2],
-                gw[3],
-                self.dev.dropped
-            );
+        let mut wait = IDLE_POLL_MS;
+        if let Some(stack) = &mut self.stack {
+            let delay = stack.poll(now, &mut self.dev);
+            let status = stack.status();
+            if status != self.shown {
+                self.shown = status;
+                let (ip, gw) = (status.ip, status.gateway);
+                dprintln!(
+                    "[neonet] Wi-Fi {:?}: {}.{}.{}.{}/{} gateway {}.{}.{}.{} ({} frames not sent)",
+                    status.state,
+                    ip[0],
+                    ip[1],
+                    ip[2],
+                    ip[3],
+                    status.prefix,
+                    gw[0],
+                    gw[1],
+                    gw[2],
+                    gw[3],
+                    self.dev.dropped
+                );
+            }
+            wait = if self.dev.looped.as_ref().is_some_and(|q| !q.is_empty()) {
+                0 // looped frames wait: at once
+            } else if self.linked && !self.events {
+                delay.min(LINKED_POLL_MS)
+            } else if self.linked {
+                delay
+            } else {
+                IDLE_POLL_MS
+            };
         }
+        if let Some(cell) = &mut self.cell {
+            let delay = cell.poll(now, &mut self.cdev);
+            if cell.status().state != State::Down {
+                wait = wait.min(if self.cell_events {
+                    delay
+                } else {
+                    delay.min(LINKED_POLL_MS)
+                });
+            }
+        }
+        self.count_usage(now);
         self.finish_ready(now);
-        if self.dev.looped.as_ref().is_some_and(|q| !q.is_empty()) {
-            0 // looped frames wait: at once
-        } else if self.linked && !self.events {
-            delay.min(LINKED_POLL_MS)
-        } else if self.linked {
-            delay
+        wait
+    }
+
+    /// Move the cellular device's byte counts into this month's bucket, and save it every [`USAGE_FLUSH_MS`].
+    fn count_usage(&mut self, now: u64) {
+        let (rx, tx) = (self.cdev.rx_bytes, self.cdev.tx_bytes);
+        if rx | tx != 0 {
+            (self.cdev.rx_bytes, self.cdev.tx_bytes) = (0, 0);
+            let (utc, offset) = time::utc_now();
+            self.usage.add(utc, offset, rx, tx);
+        }
+        if now.saturating_sub(self.usage_saved_ms) >= USAGE_FLUSH_MS {
+            self.save_usage(now);
+        }
+    }
+
+    /// Write `usage.bin` if it changed (a temporary file renamed over it: a cut never loses it). Nothing is written
+    /// before anything was counted, so a phone that never used cellular data has no file.
+    fn save_usage(&mut self, now: u64) {
+        self.usage_saved_ms = now;
+        if !self.usage.dirty || self.usage_frozen || self.usage.months().is_empty() {
+            return;
+        }
+        if let Err(e) = sys::replace_private(USAGE_DIR, USAGE_FILE, &self.usage.encode()) {
+            self.usage.dirty = true;
+            dprintln!("[neonet] saving the data usage failed ({})", e);
+        }
+    }
+
+    /// MODEMD's CELL_LINK: the cellular link came up with these addresses, or went down.
+    fn cell_link(&mut self, link: CellLink, now: u64) -> i32 {
+        if !link.up {
+            if let Some(cell) = &mut self.cell
+                && cell.status().state != State::Down
+            {
+                cell.link_down(); // its connections are aborted; listeners and UDP sockets stay
+                dprintln!("[neonet] cellular down");
+            }
+            self.save_usage(now);
+            return 0;
+        }
+        if link.v4.is_none() && link.v6.is_none() {
+            return err::ARGUMENT;
+        }
+        self.cdev.mtu = match usize::from(link.mtu) {
+            0 => IP_MAX,
+            m => m.clamp(576, IP_MAX),
+        };
+        let cdev = &mut self.cdev;
+        let cell = self
+            .cell
+            .get_or_insert_with(|| Stack::new(cdev, None, seed(), now));
+        cell.set_link(cdev, now, link.v4, link.v6);
+        let v4 = link.v4.map_or([0; 4], |v| v.ip);
+        dprintln!(
+            "[neonet] cellular up: {}.{}.{}.{}, IPv6 {}, MTU {}",
+            v4[0],
+            v4[1],
+            v4[2],
+            v4[3],
+            if link.v6.is_some() { "yes" } else { "no" },
+            cdev.mtu
+        );
+        0
+    }
+
+    /// STATUS: the bearer new sockets use (Wi-Fi when it has an address, else cellular) and its IPv4 lease, else
+    /// Wi-Fi's state with no bearer.
+    fn status(&self) -> Status {
+        let up = |s: &Option<Stack>| {
+            s.as_ref()
+                .map(Stack::status)
+                .filter(|s| s.state == State::Up)
+        };
+        if let Some(s) = up(&self.stack) {
+            Status {
+                bearer: Bearer::WiFi,
+                ..s
+            }
+        } else if let Some(s) = up(&self.cell) {
+            Status {
+                bearer: Bearer::Cellular,
+                ..s
+            }
         } else {
-            IDLE_POLL_MS
+            self.stack.as_ref().map_or(Status::default(), Stack::status)
         }
     }
 
@@ -324,39 +514,44 @@ impl Daemon {
 
     /// Answer `p` if it can be: `Some(p)` if it still waits (never drop it: a dropped Message completes with
     /// KErrGeneral).
-    fn try_finish(&mut self, p: Pending, now: u64) -> Option<Pending> {
-        let Some(stack) = &mut self.stack else {
+    fn try_finish(&mut self, mut p: Pending, now: u64) -> Option<Pending> {
+        let (iface, local) = match &p.wait {
+            Wait::Resolve(iface, _, _) => (*iface, 0),
+            Wait::Connect(id)
+            | Wait::Send(id, _)
+            | Wait::Recv(id)
+            | Wait::SendTo(id, _, _)
+            | Wait::RecvFrom(id)
+            | Wait::Accept(id) => split_id(*id)?, // ids are checked when they arrive
+        };
+        let Some(stack) = pick(&mut self.stack, &mut self.cell, iface) else {
             p.msg.complete(err::NOT_READY);
             return None;
         };
-        match &p.wait {
-            Wait::Resolve(q) => match stack.resolve_result(*q) {
+        match &mut p.wait {
+            Wait::Resolve(_, q, v12) => match stack.resolve_result(q) {
                 None => return Some(p), // still resolving
-                Some(r) => match r {
-                    Ok(ip) => reply_data(p.msg, &ip, 0),
-                    Err(e) => p.msg.complete(e),
-                },
+                Some(Ok(ip)) => reply_addr(p.msg, ip, *v12),
+                Some(Err(e)) => p.msg.complete(e),
             },
-            &Wait::Connect(id) => match stack.connected(id) {
+            &mut Wait::Connect(id) => match stack.connected(local) {
                 None => return Some(p), // still connecting
-                Some(r) => match r {
-                    Ok(()) => p.msg.complete(id as i32),
-                    Err(e) => {
-                        stack.close(id, now);
-                        self.owner[id] = 0;
-                        p.msg.complete(e);
-                    }
-                },
+                Some(Ok(())) => p.msg.complete(id as i32),
+                Some(Err(e)) => {
+                    stack.close(local, now);
+                    self.owner[id] = 0;
+                    p.msg.complete(e);
+                }
             },
-            Wait::Send(id, data) => match stack.send(*id, data) {
+            Wait::Send(_, data) => match stack.send(local, data) {
                 Ok(0) => return Some(p),
                 Ok(n) => p.msg.complete(n as i32),
                 Err(e) => p.msg.complete(e),
             },
-            &Wait::Recv(id) => {
+            Wait::Recv(_) => {
                 let max = p.msg.des_max_len(1).unwrap_or(0).min(MAX_IO);
                 self.scratch.resize(max, 0);
-                match stack.recv(id, &mut self.scratch) {
+                match stack.recv(local, &mut self.scratch) {
                     None => return Some(p), // nothing yet
                     Some(Ok(n)) => {
                         let data = &self.scratch[..n];
@@ -368,35 +563,46 @@ impl Daemon {
                     Some(Err(e)) => p.msg.complete(e),
                 }
             }
-            Wait::SendTo(id, to, data) => match stack.send_to(*id, *to, data) {
+            Wait::SendTo(_, to, data) => match stack.send_to(local, *to, data) {
                 Ok(0) => return Some(p),
                 Ok(n) => p.msg.complete(n as i32),
                 Err(e) => p.msg.complete(e),
             },
-            &Wait::RecvFrom(id) => {
+            Wait::RecvFrom(_) => {
                 let max = p.msg.des_max_len(1).unwrap_or(0).min(MAX_IO);
                 self.scratch.resize(max, 0);
-                match stack.recv_from(id, &mut self.scratch) {
+                match stack.recv_from(local, &mut self.scratch) {
                     None => return Some(p),
                     Some(Ok((n, from))) => {
-                        let r = p
-                            .msg
-                            .write8(1, &self.scratch[..n], 0)
-                            .and_then(|()| p.msg.write8(2, &encode_endpoint(from.0, from.1), 0));
+                        let room = p.msg.des_max_len(2).unwrap_or(0);
+                        let r = match endpoint_for(from, room) {
+                            // an IPv6 sender for a 1.1 client: the datagram is gone
+                            None => Err(err::NOT_SUPPORTED),
+                            Some((e, len)) => p
+                                .msg
+                                .write8(1, &self.scratch[..n], 0)
+                                .and_then(|()| p.msg.write8(2, &e[..len], 0)),
+                        };
                         p.msg.complete(r.map_or_else(|e| e, |()| n as i32));
                     }
                     Some(Err(e)) => p.msg.complete(e),
                 }
             }
-            &Wait::Accept(id) => match stack.accept(id) {
+            Wait::Accept(_) => match stack.accept(local) {
                 None => return Some(p),
                 Some(Ok((conn, peer))) => {
-                    self.owner[conn] = p.session;
-                    match p.msg.write8(1, &encode_endpoint(peer.0, peer.1), 0) {
-                        Ok(()) => p.msg.complete(conn as i32),
+                    let id = socket_id(iface, conn);
+                    let room = p.msg.des_max_len(1).unwrap_or(0);
+                    let r = endpoint_for(peer, room)
+                        .ok_or(err::NOT_SUPPORTED)
+                        .and_then(|(e, len)| p.msg.write8(1, &e[..len], 0));
+                    match r {
+                        Ok(()) => {
+                            self.owner[id] = p.session;
+                            p.msg.complete(id as i32);
+                        }
                         Err(e) => {
                             stack.close(conn, now);
-                            self.owner[conn] = 0;
                             p.msg.complete(e);
                         }
                     }
@@ -410,18 +616,42 @@ impl Daemon {
     /// A socket id `msg` names, if `session` owns it.
     fn owned(&self, session: u32, msg: &Message) -> Option<usize> {
         let id = usize::try_from(msg.int(0)).ok()?;
-        (id < MAX_SOCKETS && self.owner[id] == session).then_some(id)
+        (id < self.owner.len() && self.owner[id] == session).then_some(id)
     }
 
     fn wait(&mut self, session: u32, wait: Wait, msg: Message) {
         self.pending.push(Pending { session, wait, msg });
         self.finish_ready(time::millis());
     }
+
+    /// Open a socket on the interface [`route`] picks for `family`: its client id, owned by `session`.
+    fn open(
+        &mut self,
+        session: u32,
+        family: u8,
+        f: impl FnOnce(&mut Stack) -> Result<usize, i32>,
+    ) -> Result<usize, i32> {
+        let iface = route(self.stack.as_ref(), self.cell.as_ref(), family).ok_or(err::NOT_READY)?;
+        let stack = pick(&mut self.stack, &mut self.cell, iface).ok_or(err::NOT_READY)?;
+        let id = socket_id(iface, f(stack)?);
+        self.owner[id] = session;
+        Ok(id)
+    }
 }
 
-fn reply_data(msg: Message, data: &[u8], r: i32) {
-    match msg.write8(1, data, 0) {
-        Ok(()) => msg.complete(r),
+/// RESOLVE's answer: an ADDR for a 1.2 client, 4 bytes of IPv4 for a 1.1 one.
+fn reply_addr(msg: Message, ip: IpAddr, v12: bool) {
+    let r = match ip {
+        _ if v12 => msg.write8(1, &encode_addr(ip), 0),
+        IpAddr::V4(a) => msg.write8(1, &a.octets(), 0),
+        IpAddr::V6(_) => Err(err::NOT_SUPPORTED),
+    };
+    msg.complete(r.map_or_else(|e| e, |()| 0));
+}
+
+fn write_out(msg: Message, data: &[u8]) {
+    match msg.write8(0, data, 0) {
+        Ok(()) => msg.complete(0),
         Err(e) => msg.complete(e),
     }
 }
@@ -440,19 +670,38 @@ impl Service for Daemon {
     fn message(&mut self, session: &mut u32, msg: Message) {
         let session = *session;
         let f = msg.function();
-        if f == op::STATUS {
-            let s = self.stack.as_ref().map_or(Status::default(), Stack::status);
-            match msg.write8(0, &s.encode(), 0) {
-                Ok(()) => msg.complete(0),
-                Err(e) => msg.complete(e),
-            }
-            return;
-        }
-        let Some(stack) = &mut self.stack else {
-            msg.complete(err::NOT_READY);
-            return;
-        };
         match f {
+            op::STATUS => write_out(msg, &self.status().encode()),
+            op::STATUS6 => {
+                let s = self
+                    .cell
+                    .as_ref()
+                    .map_or(Status6::default(), Stack::status6);
+                write_out(msg, &s.encode());
+            }
+            op::USAGE => {
+                let (utc, offset) = time::utc_now();
+                self.usage.add(utc, offset, 0, 0); // a new month shows even before its first byte
+                let mut b = [0u8; USAGE_SIZE];
+                let n = encode_usage(self.usage.months(), &mut b);
+                write_out(msg, &b[..n]);
+            }
+            op::CELL_LINK => {
+                if msg.client_sid() != MODEMD_SID {
+                    return msg.complete(err::PERMISSION_DENIED);
+                }
+                let link = match msg.des_len(0) {
+                    Ok(CELL_LINK_SIZE) => msg.read8_vec(0).ok().and_then(|b| CellLink::decode(&b)),
+                    _ => None,
+                };
+                match link {
+                    Some(link) => {
+                        let r = self.cell_link(link, time::millis());
+                        msg.complete(r);
+                    }
+                    None => msg.complete(err::ARGUMENT),
+                }
+            }
             op::RESOLVE => {
                 let name = match msg.read8_vec(0) {
                     Ok(n) if !n.is_empty() && n.len() <= 255 => n,
@@ -461,22 +710,43 @@ impl Service for Daemon {
                 let Ok(name) = core::str::from_utf8(&name) else {
                     return msg.complete(err::ARGUMENT);
                 };
-                match stack.resolve(name) {
-                    Ok(Lookup::Ip(ip)) => reply_data(msg, &ip, 0),
-                    Ok(Lookup::Query(q)) => self.wait(session, Wait::Resolve(q), msg),
+                // a 1.1 client's 4-byte buffer takes only IPv4; a 1.2 client names the family it wants
+                let v12 = msg.des_max_len(1).unwrap_or(0) >= ADDR_SIZE;
+                let want = if v12 {
+                    match u8::try_from(msg.int(2)) {
+                        Ok(f @ (family::ANY | family::V4 | family::V6)) => f,
+                        _ => return msg.complete(err::ARGUMENT),
+                    }
+                } else {
+                    family::V4
+                };
+                let Some(iface) = route(self.stack.as_ref(), self.cell.as_ref(), want) else {
+                    return msg.complete(err::NOT_READY);
+                };
+                let Some(stack) = pick(&mut self.stack, &mut self.cell, iface) else {
+                    return msg.complete(err::NOT_READY);
+                };
+                match stack.resolve(name, want) {
+                    Ok(Lookup::Ip(ip)) => reply_addr(msg, ip, v12),
+                    Ok(Lookup::Query(q)) => self.wait(session, Wait::Resolve(iface, q, v12), msg),
                     Err(e) => msg.complete(e),
                 }
             }
             op::CONNECT => {
-                let ip = (msg.int(0) as u32).to_be_bytes();
-                let Ok(port) = u16::try_from(msg.int(1)) else {
+                let Some((port, fam)) = split_port_arg(msg.int(1)) else {
                     return msg.complete(err::ARGUMENT);
                 };
-                match stack.connect(ip, port) {
-                    Ok(id) => {
-                        self.owner[id] = session;
-                        self.wait(session, Wait::Connect(id), msg);
+                let ip: IpAddr = if fam == family::V6 {
+                    let mut a = [0u8; 16];
+                    match msg.read8(2, &mut a, 0) {
+                        Ok(16) => Ipv6Addr::from(a).into(),
+                        _ => return msg.complete(err::ARGUMENT),
                     }
+                } else {
+                    Ipv4Addr::from(msg.int(0) as u32).into()
+                };
+                match self.open(session, fam, |s| s.connect(SocketAddr::new(ip, port))) {
+                    Ok(id) => self.wait(session, Wait::Connect(id), msg),
                     Err(e) => msg.complete(e),
                 }
             }
@@ -507,18 +777,14 @@ impl Service for Daemon {
                 let Ok(port) = u16::try_from(msg.int(0)) else {
                     return msg.complete(err::ARGUMENT);
                 };
-                let r = if f == op::LISTEN {
-                    stack.listen(port)
-                } else {
-                    stack.udp_open(port)
-                };
-                match r {
-                    Ok(id) => {
-                        self.owner[id] = session;
-                        msg.complete(id as i32);
+                let r = self.open(session, family::ANY, |s| {
+                    if f == op::LISTEN {
+                        s.listen(port)
+                    } else {
+                        s.udp_open(port)
                     }
-                    Err(e) => msg.complete(e),
-                }
+                });
+                msg.complete(r.map_or_else(|e| e, |id| id as i32));
             }
             op::SEND_TO => {
                 let Some(id) = self.owned(session, &msg) else {
@@ -528,8 +794,10 @@ impl Service for Daemon {
                     Ok(n) if n <= MAX_IO => {}
                     _ => return msg.complete(err::ARGUMENT),
                 }
-                let to = match msg.read8_vec(2) {
-                    Ok(b) if b.len() == ENDPOINT_SIZE => decode_endpoint(&b),
+                let to = match msg.des_len(2) {
+                    Ok(n) if n <= ENDPOINT6_SIZE => {
+                        msg.read8_vec(2).ok().and_then(|b| decode_any_endpoint(&b))
+                    }
                     _ => None,
                 };
                 let Some(to) = to else {
@@ -558,12 +826,15 @@ impl Service for Daemon {
                 self.pending.push(p);
                 continue;
             }
-            if let (Wait::Resolve(q), Some(s)) = (&p.wait, &mut self.stack) {
-                s.resolve_cancel(*q);
+            let Pending { wait, msg, .. } = p;
+            if let Wait::Resolve(iface, q, _) = wait
+                && let Some(s) = pick(&mut self.stack, &mut self.cell, iface)
+            {
+                s.resolve_cancel(q);
             }
-            p.msg.complete(err::CANCEL);
+            msg.complete(err::CANCEL);
         }
-        for id in 0..MAX_SOCKETS {
+        for id in 0..self.owner.len() {
             if self.owner[id] == session {
                 self.close(id);
             }
@@ -590,10 +861,28 @@ impl Daemon {
                 _ => self.pending.push(p),
             }
         }
-        if let Some(s) = &mut self.stack {
-            s.close(id, time::millis());
+        if let Some((iface, local)) = split_id(id)
+            && let Some(s) = pick(&mut self.stack, &mut self.cell, iface)
+        {
+            s.close(local, time::millis());
         }
         self.owner[id] = 0;
+    }
+}
+
+/// `usage.bin`, and whether it must not be overwritten (it is there but could not be read).
+fn load_usage() -> (Usage, bool) {
+    let path = alloc::format!("{USAGE_DIR}{USAGE_FILE}");
+    match sys::load_private(&path, 8 + USAGE_SIZE) {
+        Ok(b) => (Usage::load(Some(&b)), false),
+        Err(err::NOT_FOUND | KERR_PATH_NOT_FOUND) => (Usage::load(None), false),
+        Err(e) => {
+            dprintln!(
+                "[neonet] data usage unreadable ({}): not counted on C: this run",
+                e
+            );
+            (Usage::load(None), true)
+        }
     }
 }
 
@@ -616,6 +905,7 @@ fn main() -> i32 {
     }
     let mut probe = [0u8; 29 + 64];
     let wifi = link(3, &mut probe, false) != Err(KERR_NOT_SUPPORTED);
+    let (usage, usage_frozen) = load_usage();
     let mut d = Daemon {
         dev: Wlan {
             rx: [0; ETH_MAX],
@@ -627,17 +917,31 @@ fn main() -> i32 {
         next_link_ms: 0,
         events: false,
         shown: Status::default(),
+        cdev: Cell {
+            rx: [0; IP_MAX],
+            mtu: IP_MAX,
+            dropped: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        },
+        cell: None,
+        cell_events: false,
+        usage,
+        usage_frozen,
+        usage_saved_ms: time::millis(),
         pending: Vec::new(),
-        owner: [0; MAX_SOCKETS],
+        owner: [0; 2 * MAX_SOCKETS],
         next_session: 0,
         scratch: Vec::new(),
     };
     rt::block_on(async {
         let mut receive = pin!(server.receive());
-        let mut event = pin!(LinkEvent::new());
+        let mut event = pin!(LinkEvent::new(WLAN_LINK));
+        let mut cell_event = pin!(LinkEvent::new(sys::CELL_LINK));
         loop {
             let wait_ms = d.pump(time::millis()).max(1);
-            let wait = rt::select(event.as_mut(), time::delay((wait_ms * 1000) as i32));
+            let events = rt::select(event.as_mut(), cell_event.as_mut());
+            let wait = rt::select(events, time::delay((wait_ms * 1000) as i32));
             match rt::select(receive.as_mut(), wait).await {
                 Either::Left(Ok(msg)) => {
                     receive.set(server.receive());
@@ -647,7 +951,8 @@ fn main() -> i32 {
                     dprintln!("[neonet] receive failed ({}): exiting", e);
                     return e;
                 }
-                Either::Right(Either::Left(())) => d.next_link_ms = 0, // a frame or a link change: look now
+                Either::Right(Either::Left(Either::Left(()))) => d.next_link_ms = 0, // a frame or a link change: look now
+                Either::Right(Either::Left(Either::Right(()))) => {} // a cellular packet or link change: pump polls
                 Either::Right(Either::Right(())) => {}
             }
             if event.works() != d.events {
@@ -657,6 +962,7 @@ fn main() -> i32 {
                     if d.events { "on" } else { "off: polling" }
                 );
             }
+            d.cell_events = cell_event.works();
         }
     })
 }

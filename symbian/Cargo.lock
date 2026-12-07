@@ -333,6 +333,7 @@ name = "neonet"
 version = "0.1.0"
 dependencies = [
  "e32",
+ "neohw-sys",
  "net",
  "smoltcp",
 ]

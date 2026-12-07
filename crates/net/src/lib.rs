@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! NeoNet (docs hardware/wifi.md W5): the phone's IP stack over the Wi-Fi link, on smoltcp. [`Stack`] holds the Ethernet
-//! interface, a DHCPv4 client, a DNS resolver and up to [`MAX_SOCKETS`] TCP, listening and UDP sockets (one id
-//! space; W7 added UDP and listening); the caller (NEONET.EXE) moves the
-//! frames in and out through a `smoltcp::phy::Device` and calls [`Stack::poll`]. Sans-I/O: the clock and the device
-//! are parameters, so the host tests run it on smoltcp's loopback device.
+//! NeoNet (docs hardware/wifi.md W5, C10): the phone's IP stack, on smoltcp. A [`Stack`] is one interface: Wi-Fi's
+//! Ethernet one (a DHCPv4 client, IPv4 only), or the cellular link's bare IP packets (IPv4 and IPv6, fixed addresses
+//! from MODEMD), each with a DNS resolver and up to [`MAX_SOCKETS`] TCP, listening and UDP sockets. NEONET.EXE holds
+//! one per interface ([`route`] picks one for a new socket, [`socket_id`] says which a socket is on), moves the
+//! packets in and out through a `smoltcp::phy::Device` and calls [`Stack::poll`]; [`usage::Usage`] counts the
+//! cellular data per month. Sans-I/O: the clock and the device are parameters, so the host tests run it on smoltcp's
+//! loopback device.
 #![no_std]
 
 extern crate alloc;
@@ -11,15 +13,21 @@ extern crate alloc;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod proto;
+pub mod usage;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use proto::{State, Status, err};
+use core::net::{IpAddr, Ipv6Addr, SocketAddr};
+use proto::{CellV4, CellV6, State, Status, Status6, err, family};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::Device;
 use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{
+    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr,
+    Ipv6Cidr,
+};
 
 pub use smoltcp::socket::dns::QueryHandle;
 
@@ -54,53 +62,108 @@ struct Sock {
     closed_at: Option<u64>,
 }
 
-/// An IPv4 address and port.
+/// An IPv4 address and port (the 1.1 client API).
 pub type Endpoint = ([u8; 4], u16);
 
-fn endpoint(e: smoltcp::wire::IpEndpoint) -> Endpoint {
-    let IpAddress::Ipv4(a) = e.addr;
-    (a.octets(), e.port)
+/// The outcome of [`Stack::resolve`]: an address at once (the name was one), or a DNS query to poll.
+pub enum Lookup {
+    Ip(IpAddr),
+    Query(Query),
 }
 
-/// The outcome of [`Stack::resolve`]: an address at once (the name was one), or a DNS query to poll.
-#[derive(Clone, Copy)]
-pub enum Lookup {
-    Ip([u8; 4]),
-    Query(QueryHandle),
+/// A running name lookup: an A or AAAA query, and (for [`family::ANY`] on a link with both families) the AAAA query
+/// to try when the A query finds nothing.
+pub struct Query {
+    handle: QueryHandle,
+    /// the name again, for the AAAA query after a failed A query
+    then_aaaa: Option<String>,
+}
+
+/// One of NEONET's interfaces; a socket id says which ([`socket_id`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Iface {
+    WiFi = 0,
+    Cell = 1,
+}
+
+/// The id a client sees for socket `local` of `iface`'s stack: `0..2 * MAX_SOCKETS`.
+pub const fn socket_id(iface: Iface, local: usize) -> usize {
+    iface as usize * MAX_SOCKETS + local
+}
+
+/// A client's socket id as (interface, the stack's own id).
+pub fn split_id(id: usize) -> Option<(Iface, usize)> {
+    match id / MAX_SOCKETS {
+        0 => Some((Iface::WiFi, id)),
+        1 => Some((Iface::Cell, id - MAX_SOCKETS)),
+        _ => None,
+    }
+}
+
+/// The interface a new socket (or lookup) of `family` uses: Wi-Fi when it has such an address, else the cellular link
+/// when it has one, else whichever exists (it answers `KErrNotReady` until it is up; listeners and UDP sockets open
+/// anyway). Sockets never move: when their interface goes down they are aborted ([`Stack::link_down`]).
+pub fn route(wifi: Option<&Stack>, cell: Option<&Stack>, family: u8) -> Option<Iface> {
+    let has = |s: Option<&Stack>| s.is_some_and(|s| s.has(family));
+    if has(wifi) {
+        Some(Iface::WiFi)
+    } else if has(cell) {
+        Some(Iface::Cell)
+    } else if wifi.is_some() {
+        Some(Iface::WiFi)
+    } else {
+        cell.map(|_| Iface::Cell)
+    }
 }
 
 pub struct Stack {
     iface: Interface,
     sockets: SocketSet<'static>,
-    /// The DHCP client; `None` once [`Stack::set_static`] gave a fixed address.
+    /// The DHCP client; `None` once [`Stack::set_static`] or [`Stack::set_link`] gave fixed addresses, and on a bare
+    /// IP link.
     dhcp: Option<SocketHandle>,
     dns: SocketHandle,
     socks: Vec<Option<Sock>>,
     status: Status,
+    status6: Status6,
     next_port: u16,
+    /// What the interface was made with, to make it again for a new MTU ([`Stack::set_link`]).
+    hw: HardwareAddress,
+    seed: u64,
+    mtu: usize,
 }
 
 impl Stack {
-    /// A stack for the interface with MAC `mac`. `seed` should be random (TCP sequence numbers, DNS ids, ports).
-    pub fn new<D: Device + ?Sized>(dev: &mut D, mac: [u8; 6], seed: u64, now_ms: u64) -> Self {
-        let mut config = Config::new(EthernetAddress(mac).into());
-        config.random_seed = seed;
-        let iface = Interface::new(config, dev, Instant::from_millis(now_ms as i64));
+    /// A stack for an Ethernet interface with MAC `mac` (Wi-Fi: DHCP once [`Stack::link_up`]), or with `None` for a
+    /// link of bare IP packets (the cellular one: [`Stack::set_link`] gives its addresses). `seed` should be random
+    /// (TCP sequence numbers, DNS ids, ports).
+    pub fn new<D: Device + ?Sized>(
+        dev: &mut D,
+        mac: Option<[u8; 6]>,
+        seed: u64,
+        now_ms: u64,
+    ) -> Self {
+        let hw = mac.map_or(HardwareAddress::Ip, |m| EthernetAddress(m).into());
+        let iface = new_iface(dev, hw, seed, now_ms);
         let mut sockets = SocketSet::new(vec![]);
-        let dhcp = sockets.add(dhcpv4::Socket::new());
+        let dhcp = mac.map(|_| sockets.add(dhcpv4::Socket::new()));
         let dns = sockets.add(dns::Socket::new(&[], vec![]));
         Self {
             iface,
             sockets,
-            dhcp: Some(dhcp),
+            dhcp,
             dns,
             socks: (0..MAX_SOCKETS).map(|_| None).collect(),
             status: Status::default(),
+            status6: Status6::default(),
             next_port: 49152 + (seed % 16384) as u16,
+            hw,
+            seed,
+            mtu: dev.capabilities().max_transmission_unit,
         }
     }
 
-    /// The Wi-Fi link came up: DHCP starts at the next poll.
+    /// The link came up: DHCP starts at the next poll (Wi-Fi).
     pub fn link_up(&mut self) {
         if self.status.state == State::Down {
             self.status.state = State::Configuring;
@@ -121,18 +184,58 @@ impl Stack {
 
     /// A fixed address instead of DHCP (NEONET's loopback interface on a board without Wi-Fi, e.g. Syborg).
     pub fn set_static(&mut self, ip: [u8; 4], prefix: u8) {
+        self.drop_dhcp();
+        let v4 = CellV4 {
+            ip,
+            prefix,
+            ..CellV4::default()
+        };
+        self.configure(Some(v4), None);
+    }
+
+    /// The cellular link is up with these addresses (MODEMD's CELL_LINK; no DHCP or SLAAC on it). `dev` carries the
+    /// link's MTU: a new one remakes the interface (its sockets stay).
+    pub fn set_link<D: Device + ?Sized>(
+        &mut self,
+        dev: &mut D,
+        now_ms: u64,
+        v4: Option<CellV4>,
+        v6: Option<CellV6>,
+    ) {
+        self.drop_dhcp();
+        let mtu = dev.capabilities().max_transmission_unit;
+        if mtu != self.mtu {
+            self.iface = new_iface(dev, self.hw, self.seed ^ now_ms, now_ms);
+            self.mtu = mtu;
+        }
+        self.link_up();
+        self.configure(v4, v6);
+    }
+
+    fn drop_dhcp(&mut self) {
         if let Some(dhcp) = self.dhcp.take() {
             self.sockets.remove(dhcp);
         }
-        self.configure(
-            Ipv4Cidr::new(Ipv4Address::from_octets(ip), prefix),
-            None,
-            &[],
-        );
     }
 
+    /// The IPv4 state and lease (its `bearer` is NEONET's to fill in).
     pub fn status(&self) -> Status {
         self.status
+    }
+
+    /// The IPv6 address, if the link has one (only the cellular link).
+    pub fn status6(&self) -> Status6 {
+        self.status6
+    }
+
+    /// The link is up with an address of `family` ([`family::ANY`]: any).
+    pub fn has(&self, family: u8) -> bool {
+        self.status.state == State::Up
+            && match family {
+                family::V4 => self.status.ip != [0; 4],
+                family::V6 => self.status6.up,
+                _ => true,
+            }
     }
 
     /// Move frames and timers: call it whenever frames may have arrived, and again within the returned ms.
@@ -142,24 +245,22 @@ impl Stack {
         }
         let now = Instant::from_millis(now_ms as i64);
         self.iface.poll(now, dev, &mut self.sockets);
-        let Some(dhcp) = self.dhcp else {
-            self.reap(now_ms);
-            return self
-                .iface
-                .poll_delay(now, &self.sockets)
-                .map_or(MAX_DELAY_MS, |d| d.total_millis().min(MAX_DELAY_MS));
-        };
-        let lease = match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
-            None => None,
-            Some(dhcpv4::Event::Configured(c)) => {
-                Some(Some((c.address, c.router, c.dns_servers.clone())))
+        if let Some(dhcp) = self.dhcp {
+            let lease = match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
+                None => None,
+                Some(dhcpv4::Event::Configured(c)) => Some(Some(CellV4 {
+                    ip: c.address.address().octets(),
+                    prefix: c.address.prefix_len(),
+                    gateway: c.router.map_or([0; 4], |r| r.octets()),
+                    dns: [0, 1].map(|i| c.dns_servers.get(i).map_or([0; 4], |d| d.octets())),
+                })),
+                Some(dhcpv4::Event::Deconfigured) => Some(None),
+            };
+            match lease {
+                Some(Some(v4)) => self.configure(Some(v4), None),
+                Some(None) => self.deconfigure(),
+                None => {}
             }
-            Some(dhcpv4::Event::Deconfigured) => Some(None),
-        };
-        match lease {
-            Some(Some((address, router, dns))) => self.configure(address, router, &dns),
-            Some(None) => self.deconfigure(),
-            None => {}
         }
         self.reap(now_ms);
         self.iface
@@ -167,33 +268,76 @@ impl Stack {
             .map_or(MAX_DELAY_MS, |d| d.total_millis().min(MAX_DELAY_MS))
     }
 
-    fn configure(&mut self, address: Ipv4Cidr, router: Option<Ipv4Address>, dns: &[Ipv4Address]) {
+    /// Take these addresses (a family's `gateway` all-zero: none). On a bare IP link the next hop is never used, but
+    /// smoltcp still wants a route, so one goes through our own address when no gateway was given.
+    fn configure(&mut self, v4: Option<CellV4>, v6: Option<CellV6>) {
         self.iface.update_ip_addrs(|a| {
             a.clear();
-            let _ = a.push(IpCidr::Ipv4(address));
+            if let Some(v4) = v4 {
+                let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(v4.ip.into(), v4.prefix)));
+            }
+            if let Some(v6) = v6 {
+                let _ = a.push(IpCidr::Ipv6(Ipv6Cidr::new(v6.ip.into(), v6.prefix)));
+            }
         });
+        let bare = self.hw == HardwareAddress::Ip;
         let routes = self.iface.routes_mut();
-        match router {
-            Some(r) => drop(routes.add_default_ipv4_route(r)),
-            None => drop(routes.remove_default_ipv4_route()),
+        routes.remove_default_ipv4_route();
+        routes.remove_default_ipv6_route();
+        if let Some(v4) = v4 {
+            if v4.gateway != [0; 4] {
+                let _ = routes.add_default_ipv4_route(v4.gateway.into());
+            } else if bare {
+                let _ = routes.add_default_ipv4_route(v4.ip.into());
+            }
         }
-        let servers: Vec<IpAddress> = dns.iter().map(|&d| d.into()).collect();
+        if let Some(v6) = v6 {
+            let gw = if v6.gateway == [0; 16] {
+                v6.ip
+            } else {
+                v6.gateway
+            };
+            let _ = routes.add_default_ipv6_route(gw.into());
+        }
+        // IPv4's DNS first: smoltcp asks one server. shortcut: no SLAAC (and so no IPv6) on Wi-Fi, add with smoltcp
+        // RA support.
+        let v4_dns = v4
+            .into_iter()
+            .flat_map(|v| v.dns)
+            .map(|d| IpAddress::from(Ipv4Address::from(d)));
+        let v6_dns = v6
+            .into_iter()
+            .flat_map(|v| v.dns)
+            .map(|d| IpAddress::from(Ipv6Addr::from(d)));
+        let servers: Vec<IpAddress> = v4_dns
+            .chain(v6_dns)
+            .filter(|a| !a.is_unspecified())
+            .collect();
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
             .update_servers(&servers);
+        let v4 = v4.unwrap_or_default();
         self.status = Status {
             state: State::Up,
-            ip: address.address().octets(),
-            prefix: address.prefix_len(),
-            gateway: router.map_or([0; 4], |r| r.octets()),
-            dns: [0, 1].map(|i| dns.get(i).map_or([0; 4], |d| d.octets())),
+            ip: v4.ip,
+            prefix: v4.prefix,
+            gateway: v4.gateway,
+            dns: v4.dns,
             ..Status::default() // the bearer is NEONET's to say (C10)
         };
+        self.status6 = v6.map_or(Status6::default(), |v6| Status6 {
+            up: true,
+            ip: v6.ip,
+            prefix: v6.prefix,
+            gateway: v6.gateway,
+            dns: v6.dns,
+        });
     }
 
     fn deconfigure(&mut self) {
         self.iface.update_ip_addrs(|a| a.clear());
         self.iface.routes_mut().remove_default_ipv4_route();
+        self.iface.routes_mut().remove_default_ipv6_route();
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
             .update_servers(&[]);
@@ -205,6 +349,7 @@ impl Stack {
             },
             ..Status::default()
         };
+        self.status6 = Status6::default();
     }
 
     /// Free the sockets whose close finished (or lingered too long).
@@ -223,60 +368,86 @@ impl Stack {
         }
     }
 
-    /// Start resolving `name` (a host name or a dotted IPv4 address).
-    pub fn resolve(&mut self, name: &str) -> Result<Lookup, i32> {
-        if let Ok(ip) = name.parse::<Ipv4Address>() {
-            return Ok(Lookup::Ip(ip.octets()));
+    /// Start resolving `name` (a host name or an address) to an address of `want` ([`family::ANY`]: IPv4 when the
+    /// link has it and the name an A record, else IPv6). AAAA is only asked on a link with IPv6 (cellular), unless
+    /// IPv6 is asked for.
+    pub fn resolve(&mut self, name: &str, want: u8) -> Result<Lookup, i32> {
+        if let Ok(ip) = name.parse::<IpAddr>() {
+            return Ok(Lookup::Ip(ip));
         }
         if name.eq_ignore_ascii_case("localhost") {
-            return Ok(Lookup::Ip([127, 0, 0, 1]));
+            return Ok(Lookup::Ip([127, 0, 0, 1].into()));
         }
-        if self.status.state != State::Up || self.status.dns == [[0; 4]; 2] {
+        if self.status.state != State::Up {
             return Err(err::NOT_READY);
         }
-        let cx = self.iface.context();
-        self.sockets
-            .get_mut::<dns::Socket>(self.dns)
-            .start_query(cx, name, DnsQueryType::A)
-            .map(Lookup::Query)
-            .map_err(|_| err::ARGUMENT)
+        let (a, aaaa) = match want {
+            family::V4 => (true, false),
+            family::V6 => (false, true),
+            _ => (self.has(family::V4), self.has(family::V6)),
+        };
+        let then_aaaa = (a && aaaa).then(|| String::from(name));
+        let kind = if a {
+            DnsQueryType::A
+        } else {
+            DnsQueryType::Aaaa
+        };
+        Ok(Lookup::Query(Query {
+            handle: self.query(name, kind)?,
+            then_aaaa,
+        }))
     }
 
-    /// A query's result: `None` while it runs. Polling a finished query again panics (smoltcp frees its slot).
-    pub fn resolve_result(&mut self, q: QueryHandle) -> Option<Result<[u8; 4], i32>> {
-        match self
+    fn query(&mut self, name: &str, kind: DnsQueryType) -> Result<QueryHandle, i32> {
+        let cx = self.iface.context();
+        let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
+        match dns.start_query(cx, name, kind) {
+            Ok(q) => Ok(q),
+            Err(dns::StartQueryError::NoFreeSlot) => Err(err::IN_USE),
+            Err(_) => Err(err::ARGUMENT),
+        }
+    }
+
+    /// A query's result: `None` while it runs (an A query that found nothing may go on as an AAAA query). Polling a
+    /// finished query again panics (smoltcp frees its slot).
+    pub fn resolve_result(&mut self, q: &mut Query) -> Option<Result<IpAddr, i32>> {
+        let r = match self
             .sockets
             .get_mut::<dns::Socket>(self.dns)
-            .get_query_result(q)
+            .get_query_result(q.handle)
         {
-            Err(dns::GetQueryResultError::Pending) => None,
-            Err(dns::GetQueryResultError::Failed) => Some(Err(err::NOT_FOUND)),
-            Ok(addrs) => Some(
-                addrs
-                    .first()
-                    .map(|IpAddress::Ipv4(v4)| v4.octets()) // IPv4 only: A records
-                    .ok_or(err::NOT_FOUND),
-            ),
+            Err(dns::GetQueryResultError::Pending) => return None,
+            Err(dns::GetQueryResultError::Failed) => Err(err::NOT_FOUND),
+            Ok(addrs) => addrs.first().map(|&a| a.into()).ok_or(err::NOT_FOUND),
+        };
+        if r.is_err()
+            && let Some(name) = q.then_aaaa.take()
+        {
+            match self.query(&name, DnsQueryType::Aaaa) {
+                Ok(h) => q.handle = h,
+                Err(e) => return Some(Err(e)),
+            }
+            return None;
         }
+        Some(r)
     }
 
     /// Give up on a query (its client went away).
-    pub fn resolve_cancel(&mut self, q: QueryHandle) {
+    pub fn resolve_cancel(&mut self, q: Query) {
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
-            .cancel_query(q);
+            .cancel_query(q.handle);
     }
 
-    /// Open a TCP connection to `ip:port`: its id at once; [`Stack::connected`] says when it is up.
-    pub fn connect(&mut self, ip: [u8; 4], port: u16) -> Result<usize, i32> {
+    /// Open a TCP connection to `to`: its id at once; [`Stack::connected`] says when it is up.
+    pub fn connect(&mut self, to: SocketAddr) -> Result<usize, i32> {
         if self.status.state != State::Up {
             return Err(err::NOT_READY);
         }
         let id = self.free()?;
         let mut s = new_tcp();
         let local = self.ephemeral_port();
-        let remote = (IpAddress::Ipv4(Ipv4Address::from_octets(ip)), port);
-        s.connect(self.iface.context(), remote, local)
+        s.connect(self.iface.context(), to, local)
             .map_err(|_| err::ARGUMENT)?;
         self.put(id, s, Kind::Tcp);
         Ok(id)
@@ -339,7 +510,7 @@ impl Stack {
     /// A connection to listener `id`: `None` until one is established; then its own id and the peer, and the
     /// listener listens again. shortcut: one connection waits at a time (smoltcp has no backlog), more listening
     /// sockets per port when a server needs them.
-    pub fn accept(&mut self, id: usize) -> Option<Result<(usize, Endpoint), i32>> {
+    pub fn accept(&mut self, id: usize) -> Option<Result<(usize, SocketAddr), i32>> {
         let h = match self.handle(id, |k| matches!(k, Kind::Listen(_))) {
             Ok(h) => h,
             Err(e) => return Some(Err(e)),
@@ -356,7 +527,7 @@ impl Stack {
             }
             _ => {}
         }
-        let peer = s.remote_endpoint().map(endpoint)?;
+        let peer = s.remote_endpoint().map(SocketAddr::from)?;
         let conn = match self.free() {
             Ok(c) => c,
             Err(e) => return Some(Err(e)),
@@ -404,7 +575,7 @@ impl Stack {
     }
 
     /// Queue one datagram to `to`: its length, or 0 while the send buffer is full.
-    pub fn send_to(&mut self, id: usize, to: Endpoint, data: &[u8]) -> Result<usize, i32> {
+    pub fn send_to(&mut self, id: usize, to: SocketAddr, data: &[u8]) -> Result<usize, i32> {
         let h = self.handle(id, |k| matches!(k, Kind::Udp(_)))?;
         if self.status.state != State::Up {
             return Err(err::NOT_READY);
@@ -412,7 +583,6 @@ impl Stack {
         if data.len() > UDP_BUF {
             return Err(err::OVERFLOW);
         }
-        let to = (IpAddress::Ipv4(Ipv4Address::from_octets(to.0)), to.1);
         match self.sockets.get_mut::<udp::Socket>(h).send_slice(data, to) {
             Ok(()) => Ok(data.len()),
             Err(udp::SendError::BufferFull) => Ok(0),
@@ -426,13 +596,13 @@ impl Stack {
         &mut self,
         id: usize,
         buf: &mut [u8],
-    ) -> Option<Result<(usize, Endpoint), i32>> {
+    ) -> Option<Result<(usize, SocketAddr), i32>> {
         let h = match self.handle(id, |k| matches!(k, Kind::Udp(_))) {
             Ok(h) => h,
             Err(e) => return Some(Err(e)),
         };
         match self.sockets.get_mut::<udp::Socket>(h).recv_slice(buf) {
-            Ok((n, meta)) => Some(Ok((n, endpoint(meta.endpoint)))),
+            Ok((n, meta)) => Some(Ok((n, meta.endpoint.into()))),
             Err(udp::RecvError::Exhausted) => None,
             Err(udp::RecvError::Truncated) => Some(Err(err::OVERFLOW)),
         }
@@ -492,6 +662,17 @@ impl Stack {
     }
 }
 
+fn new_iface<D: Device + ?Sized>(
+    dev: &mut D,
+    hw: HardwareAddress,
+    seed: u64,
+    now_ms: u64,
+) -> Interface {
+    let mut config = Config::new(hw);
+    config.random_seed = seed;
+    Interface::new(config, dev, Instant::from_millis(now_ms as i64))
+}
+
 fn new_tcp() -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; TCP_BUF]),
@@ -507,13 +688,26 @@ mod tests {
     use smoltcp::phy::{Loopback, Medium};
 
     const MAC: [u8; 6] = [0x02, 0x4e, 0, 0, 0, 1];
+    const LO80: SocketAddr = SocketAddr::new(IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 80);
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn v4(ip: [u8; 4], prefix: u8) -> CellV4 {
+        CellV4 {
+            ip,
+            prefix,
+            ..CellV4::default()
+        }
+    }
 
     /// A stack on the loopback device, holding 127.0.0.1/8 as if DHCP had given it.
     fn stack(dev: &mut Loopback) -> Stack {
-        let mut s = Stack::new(dev, MAC, 7, 0);
+        let mut s = Stack::new(dev, Some(MAC), 7, 0);
         s.link_up();
         s.poll(0, dev); // the DHCP client's first event (Deconfigured) is out of the way
-        s.configure(Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8), None, &[]);
+        s.configure(Some(v4([127, 0, 0, 1], 8)), None);
         s
     }
 
@@ -528,7 +722,7 @@ mod tests {
         server.listen(80).unwrap();
         let server = s.sockets.add(server);
 
-        let id = s.connect([127, 0, 0, 1], 80).unwrap();
+        let id = s.connect(LO80).unwrap();
         assert_eq!(s.connected(id), None);
         let (mut now, mut sent, mut got, mut request) = (0u64, false, Vec::new(), Vec::new());
         let mut eof = false;
@@ -573,12 +767,15 @@ mod tests {
     #[test]
     fn connect_needs_an_address() {
         let mut dev = Loopback::new(Medium::Ethernet);
-        let mut s = Stack::new(&mut dev, MAC, 7, 0);
-        assert_eq!(s.connect([10, 0, 0, 1], 80), Err(err::NOT_READY));
+        let mut s = Stack::new(&mut dev, Some(MAC), 7, 0);
+        assert_eq!(s.connect(sa("10.0.0.1:80")), Err(err::NOT_READY));
         s.link_up();
         assert_eq!(s.status().state, State::Configuring);
-        assert_eq!(s.connect([10, 0, 0, 1], 80), Err(err::NOT_READY));
-        assert_eq!(s.resolve("example.com").err(), Some(err::NOT_READY));
+        assert_eq!(s.connect(sa("10.0.0.1:80")), Err(err::NOT_READY));
+        assert_eq!(
+            s.resolve("example.com", family::ANY).err(),
+            Some(err::NOT_READY)
+        );
     }
 
     #[test]
@@ -586,12 +783,12 @@ mod tests {
         let mut dev = Loopback::new(Medium::Ethernet);
         let mut s = stack(&mut dev);
         let ids: Vec<usize> = (0..MAX_SOCKETS)
-            .map(|_| s.connect([127, 0, 0, 1], 9).unwrap())
+            .map(|_| s.connect(sa("127.0.0.1:9")).unwrap())
             .collect();
-        assert_eq!(s.connect([127, 0, 0, 1], 9), Err(err::OVERFLOW));
+        assert_eq!(s.connect(sa("127.0.0.1:9")), Err(err::OVERFLOW));
         s.close(ids[3], 0);
         s.poll(0, &mut dev); // a socket closed before it connected is freed at once
-        assert_eq!(s.connect([127, 0, 0, 1], 9), Ok(ids[3]));
+        assert_eq!(s.connect(sa("127.0.0.1:9")), Ok(ids[3]));
     }
 
     #[test]
@@ -600,7 +797,7 @@ mod tests {
         let mut s = stack(&mut dev);
         assert_eq!(s.status().ip, [127, 0, 0, 1]);
         assert_eq!(s.status().prefix, 8);
-        let id = s.connect([127, 0, 0, 1], 9).unwrap();
+        let id = s.connect(sa("127.0.0.1:9")).unwrap();
         s.link_down();
         assert_eq!(s.status(), Status::default());
         assert_eq!(s.connected(id), Some(Err(err::COULD_NOT_CONNECT)));
@@ -615,7 +812,7 @@ mod tests {
         let a = s.udp_open(5353).unwrap();
         let b = s.udp_open(0).unwrap();
         assert_eq!(s.udp_open(5353), Err(err::IN_USE));
-        assert_eq!(s.send_to(b, ([127, 0, 0, 1], 5353), b"ping"), Ok(4));
+        assert_eq!(s.send_to(b, sa("127.0.0.1:5353"), b"ping"), Ok(4));
         let mut buf = [0u8; 16];
         assert!(
             s.recv_from(a, &mut buf).is_none(),
@@ -628,10 +825,17 @@ mod tests {
             got = s.recv_from(a, &mut buf);
             now += 10;
         }
-        let (n, (ip, port)) = got.unwrap().unwrap();
-        assert_eq!((&buf[..n], ip), (&b"ping"[..], [127, 0, 0, 1]));
+        let (n, from) = got.unwrap().unwrap();
+        let port = from.port();
+        assert_eq!(
+            (&buf[..n], from.ip()),
+            (&b"ping"[..], sa("127.0.0.1:0").ip())
+        );
         assert!(port >= 49152, "from b's ephemeral port");
-        assert_eq!(s.send_to(a, ([127, 0, 0, 1], port), b"pong!"), Ok(5));
+        assert_eq!(
+            s.send_to(a, SocketAddr::new(from.ip(), port), b"pong!"),
+            Ok(5)
+        );
         let mut small = [0u8; 2];
         let mut got = None;
         while now < 6000 && got.is_none() {
@@ -657,7 +861,7 @@ mod tests {
         assert_eq!(s.listen(8080), Err(err::IN_USE));
         assert_eq!(s.listen(0), Err(err::ARGUMENT));
         assert!(s.accept(l).is_none());
-        let c = s.connect([127, 0, 0, 1], 8080).unwrap();
+        let c = s.connect(sa("127.0.0.1:8080")).unwrap();
         let mut now = 0;
         let mut conn = None;
         while now < 2000 && conn.is_none() {
@@ -665,9 +869,9 @@ mod tests {
             conn = s.accept(l);
             now += 10;
         }
-        let (a, (ip, port)) = conn.unwrap().unwrap();
-        assert_eq!(ip, [127, 0, 0, 1]);
-        assert!(port >= 49152);
+        let (a, peer) = conn.unwrap().unwrap();
+        assert_eq!(peer.ip(), sa("127.0.0.1:0").ip());
+        assert!(peer.port() >= 49152);
         assert_ne!(a, l);
         assert_eq!(s.connected(c), Some(Ok(())));
         assert_eq!(s.send(a, b"hi").unwrap(), 2);
@@ -688,7 +892,7 @@ mod tests {
     #[test]
     fn a_static_address_has_no_dhcp() {
         let mut dev = Loopback::new(Medium::Ethernet);
-        let mut s = Stack::new(&mut dev, MAC, 7, 0);
+        let mut s = Stack::new(&mut dev, Some(MAC), 7, 0);
         s.link_up();
         s.set_static([127, 0, 0, 1], 8);
         assert_eq!(s.status().state, State::Up);
@@ -697,18 +901,202 @@ mod tests {
         }
         assert_eq!(s.status().ip, [127, 0, 0, 1]);
         assert!(matches!(
-            s.resolve("localhost"),
-            Ok(Lookup::Ip([127, 0, 0, 1]))
+            s.resolve("localhost", family::ANY),
+            Ok(Lookup::Ip(IpAddr::V4(a))) if a.octets() == [127, 0, 0, 1]
         ));
     }
 
     #[test]
     fn resolve_takes_dotted_addresses() {
         let mut dev = Loopback::new(Medium::Ethernet);
-        let mut s = Stack::new(&mut dev, MAC, 7, 0);
+        let mut s = Stack::new(&mut dev, Some(MAC), 7, 0);
         assert!(matches!(
-            s.resolve("192.168.3.20"),
-            Ok(Lookup::Ip([192, 168, 3, 20]))
+            s.resolve("192.168.3.20", family::ANY),
+            Ok(Lookup::Ip(IpAddr::V4(a))) if a.octets() == [192, 168, 3, 20]
+        ));
+    }
+
+    const CELL4: [u8; 4] = [10, 64, 0, 2];
+    const CELL6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    /// A cellular stack on a bare-IP loopback device with an IPv4 and an IPv6 address and no gateways, as MODEMD
+    /// might give them; its DNS server is itself (`dns`: the tests answer on port 53).
+    fn cell(dev: &mut Loopback, v6_only: bool) -> Stack {
+        let mut s = Stack::new(dev, None, 9, 0);
+        let v4 = CellV4 {
+            ip: CELL4,
+            prefix: 30,
+            gateway: [0; 4],
+            dns: [CELL4, [0; 4]],
+        };
+        let v6 = CellV6 {
+            ip: CELL6,
+            prefix: 64,
+            gateway: [0; 16],
+            dns: [CELL6, [0; 16]],
+        };
+        s.set_link(dev, 0, (!v6_only).then_some(v4), Some(v6));
+        s
+    }
+
+    fn ip(a: impl Into<IpAddr>) -> IpAddr {
+        a.into()
+    }
+
+    /// Poll until `f` gives something (5 s of stack time at most).
+    fn until<T>(
+        s: &mut Stack,
+        dev: &mut Loopback,
+        now: &mut u64,
+        mut f: impl FnMut(&mut Stack) -> Option<T>,
+    ) -> T {
+        while *now < 5000 {
+            s.poll(*now, dev);
+            if let Some(v) = f(s) {
+                return v;
+            }
+            *now += 10;
+        }
+        panic!("timed out");
+    }
+
+    #[test]
+    fn cellular_tcp_and_udp_over_both_families() {
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut s = cell(&mut dev, false);
+        assert_eq!(s.status().ip, CELL4);
+        assert_eq!((s.status6().up, s.status6().ip), (true, CELL6));
+        assert!(s.has(family::V4) && s.has(family::V6));
+        let mut now = 0;
+        for to in [ip(CELL4), ip(CELL6)] {
+            let l = s.listen(443).unwrap();
+            let c = s.connect(SocketAddr::new(to, 443)).unwrap();
+            let (a, peer) = until(&mut s, &mut dev, &mut now, |s| s.accept(l)).unwrap();
+            assert_eq!(peer.ip(), to, "from our own address of that family");
+            assert_eq!(s.connected(c), Some(Ok(())));
+            assert_eq!(s.send(a, b"hello"), Ok(5));
+            let mut buf = [0u8; 8];
+            let n = until(&mut s, &mut dev, &mut now, |s| s.recv(c, &mut buf)).unwrap();
+            assert_eq!(&buf[..n], b"hello");
+            for id in [l, a, c] {
+                s.close(id, now);
+            }
+            let (u, v) = (s.udp_open(5000).unwrap(), s.udp_open(0).unwrap());
+            assert_eq!(s.send_to(v, SocketAddr::new(to, 5000), b"dgram"), Ok(5));
+            let (n, from) =
+                until(&mut s, &mut dev, &mut now, |s| s.recv_from(u, &mut buf)).unwrap();
+            assert_eq!((&buf[..n], from.ip()), (&b"dgram"[..], to));
+            s.close(u, now);
+            s.close(v, now);
+        }
+        s.link_down();
+        assert!(!s.has(family::ANY));
+        assert_eq!(s.status6(), Status6::default());
+    }
+
+    #[test]
+    fn routing_and_handover() {
+        let (mut wdev, mut cdev) = (Loopback::new(Medium::Ethernet), Loopback::new(Medium::Ip));
+        let mut w = Stack::new(&mut wdev, Some(MAC), 7, 0);
+        w.link_up(); // Wi-Fi linked, no lease yet
+        assert_eq!(route(None, None, family::ANY), None);
+        assert_eq!(
+            route(Some(&w), None, family::ANY),
+            Some(Iface::WiFi),
+            "it answers NotReady"
+        );
+        let mut c = cell(&mut cdev, false);
+        assert_eq!(route(Some(&w), Some(&c), family::ANY), Some(Iface::Cell));
+        // a connection made over cellular
+        let mut now = 0;
+        let l = c.listen(80).unwrap();
+        let id = c.connect(SocketAddr::new(ip(CELL4), 80)).unwrap();
+        until(&mut c, &mut cdev, &mut now, |c| c.connected(id)).unwrap();
+        // Wi-Fi gets its lease: new sockets go there, IPv6 still over cellular (no IPv6 on Wi-Fi)
+        w.configure(Some(v4([127, 0, 0, 1], 8)), None);
+        assert_eq!(route(Some(&w), Some(&c), family::ANY), Some(Iface::WiFi));
+        assert_eq!(route(Some(&w), Some(&c), family::V4), Some(Iface::WiFi));
+        assert_eq!(route(Some(&w), Some(&c), family::V6), Some(Iface::Cell));
+        // the old connection stays on cellular until the cellular link goes
+        assert_eq!(c.send(id, b"x"), Ok(1));
+        c.link_down();
+        assert_eq!(c.connected(id), Some(Err(err::COULD_NOT_CONNECT)));
+        assert_eq!(
+            route(Some(&w), Some(&c), family::V6),
+            Some(Iface::WiFi),
+            "and NotReady there"
+        );
+        c.close(l, now);
+        // ids carry their interface
+        for (iface, local) in [
+            (Iface::WiFi, 0),
+            (Iface::WiFi, 23),
+            (Iface::Cell, 0),
+            (Iface::Cell, 23),
+        ] {
+            assert_eq!(split_id(socket_id(iface, local)), Some((iface, local)));
+        }
+        assert_eq!(split_id(2 * MAX_SOCKETS), None);
+    }
+
+    /// Answer the DNS query waiting on `srv` (a UDP socket on port 53): `None` gives NXDOMAIN; returns its type.
+    fn answer_dns(s: &mut Stack, srv: usize, answer: Option<[u8; 16]>) -> Option<u16> {
+        let mut q = [0u8; 512];
+        let (n, from) = s.recv_from(srv, &mut q)?.unwrap();
+        let qtype = u16::from_be_bytes([q[n - 4], q[n - 3]]);
+        let mut r = q[..n].to_vec();
+        r[2] |= 0x80; // a response
+        match answer {
+            None => r[3] = (r[3] & 0xf0) | 3, // NXDOMAIN
+            Some(a) => {
+                r[7] = 1; // one answer: the name by pointer, AAAA, IN, TTL 60
+                r.extend_from_slice(&[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                r.extend_from_slice(&a);
+            }
+        }
+        assert_eq!(s.send_to(srv, from, &r), Ok(r.len()));
+        Some(qtype)
+    }
+
+    #[test]
+    fn resolve_prefers_ipv4_then_asks_aaaa() {
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut s = cell(&mut dev, false);
+        let srv = s.udp_open(53).unwrap();
+        let Ok(Lookup::Query(mut q)) = s.resolve("v6only.example", family::ANY) else {
+            panic!("a query")
+        };
+        let mut now = 0;
+        let first = until(&mut s, &mut dev, &mut now, |s| answer_dns(s, srv, None));
+        assert_eq!(first, 1, "A first");
+        let second = until(&mut s, &mut dev, &mut now, |s| {
+            assert!(s.resolve_result(&mut q).is_none(), "goes on as AAAA");
+            answer_dns(s, srv, Some(CELL6))
+        });
+        assert_eq!(second, 28);
+        let got = until(&mut s, &mut dev, &mut now, |s| s.resolve_result(&mut q));
+        assert_eq!(got, Ok(ip(CELL6)));
+        // IPv4 only: one A query, its failure is the answer
+        let Ok(Lookup::Query(mut q)) = s.resolve("v6only.example", family::V4) else {
+            panic!("a query")
+        };
+        until(&mut s, &mut dev, &mut now, |s| answer_dns(s, srv, None));
+        let got = until(&mut s, &mut dev, &mut now, |s| s.resolve_result(&mut q));
+        assert_eq!(got, Err(err::NOT_FOUND));
+        // a v6-only link asks AAAA at once; literals need no query
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut s = cell(&mut dev, true);
+        let srv = s.udp_open(53).unwrap();
+        let Ok(Lookup::Query(_)) = s.resolve("example.com", family::ANY) else {
+            panic!("a query")
+        };
+        assert_eq!(
+            until(&mut s, &mut dev, &mut now, |s| answer_dns(s, srv, None)),
+            28
+        );
+        assert!(matches!(
+            s.resolve("2001:db8::7", family::ANY),
+            Ok(Lookup::Ip(IpAddr::V6(_)))
         ));
     }
 }
