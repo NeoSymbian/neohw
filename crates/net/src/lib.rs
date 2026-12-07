@@ -187,6 +187,7 @@ impl Stack {
             prefix: address.prefix_len(),
             gateway: router.map_or([0; 4], |r| r.octets()),
             dns: [0, 1].map(|i| dns.get(i).map_or([0; 4], |d| d.octets())),
+            ..Status::default() // the bearer is NEONET's to say (C10)
         };
     }
 

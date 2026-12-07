@@ -36,6 +36,12 @@
 //! - v2.10 (D9): [`op::ALERT_POLICY`]: the Phone app pushes Do not disturb, its end, its exception and the favourites'
 //!   number hashes; MODEMD then holds a call's ring and vibration (favourites and repeat callers excepted) and a new
 //!   message's buzz and tone (`phone_rules::alert`). A 2.9 MODEMD answers KErrNotSupported (-5): everything rings.
+//! - v2.11 (C10, D13): mobile data ([`data`]). The shell sends [`op::SET_DATA`], [`op::SET_MODE`] and
+//!   [`op::APN_SELECT`] at every connect and change (MODEMD keeps them in memory, data off until then); NEOSET lists,
+//!   saves and deletes the APN profiles ([`Apn`], kept by the modem) directly, so a password never passes through the
+//!   shell. [`op::STATUS`] and [`op::NOTIFY`] with arg 2 = [`data::STATUS`] write [`Status::FULL_SIZE`] bytes: the
+//!   extended reply, then [`DataStatus`]. A 2.10 MODEMD answers that with the 533 bytes: decode by length. A 2.10
+//!   MODEMD answers the new ops KErrNotSupported (-5).
 //!
 //! Each op completes with KErrNone or an error: KErrNotReady (-18) without a modem/call to act on, KErrArgument (-6)
 //! for a number it refuses.
@@ -46,7 +52,7 @@ pub const NAME: &str = "NeoModem";
 /// (e32's `Session::connect_checked`), and other servers check it as the sender.
 pub const SERVER_SID: u32 = 0xE000_3001;
 /// major, minor, build
-pub const VERSION: (i8, i8, i16) = (2, 10, 0);
+pub const VERSION: (i8, i8, i16) = (2, 11, 0);
 
 pub mod op {
     pub const STATUS: i32 = 1;
@@ -115,6 +121,25 @@ pub mod op {
     /// (2.9, NEOSET only) arg0 des8 the current PIN, arg1 des8 the new one (each 4-8 ASCII digits), arg2/arg3 as
     /// [`SET_PIN_PROTECTION`]. Needs the PIN on and verified.
     pub const CHANGE_PIN: i32 = 32;
+    /// (2.11, the shell) arg0 mobile data 1/0, arg1 roaming allowed 1/0. The bearer follows: down at once when off,
+    /// up when on, registered, not roaming (unless allowed) and not in airplane mode.
+    pub const SET_DATA: i32 = 33;
+    /// (2.11, the shell) arg0 a [`super::data`] `MODE_*`. Completes once the modem took it: 0, or -1000 - its QMI
+    /// error.
+    pub const SET_MODE: i32 = 34;
+    /// (2.11, NEOSET or the shell) arg0 writable des8 (>= [`super::data::APN_LIST_ROOM`]): the modem's 3GPP profiles
+    /// as [`super::Apn::write`] records (never a password), as many as fit. Completes with the count written.
+    pub const APN_LIST: i32 = 35;
+    /// (2.11, NEOSET or the shell) arg0 des8 an [`super::Apn::write_save`] record: id 0 creates a profile, else that
+    /// one is changed; the password changes only when the record carries one (empty: none). Completes with the
+    /// profile's id (> 0), KErrArgument (-6) for a bad record, KErrNotFound (-1) for an unknown id.
+    pub const APN_SAVE: i32 = 36;
+    /// (2.11, NEOSET or the shell) arg0 profile id. The modem's default profile can't be deleted (KErrAccessDenied,
+    /// -21); deleting the selected one selects 0 again (the bearer restarts on the default).
+    pub const APN_DELETE: i32 = 37;
+    /// (2.11, the shell) arg0 profile id, 0 = the modem's default profile. A bearer that is up restarts with it.
+    /// KErrNotFound (-1) for an unknown id.
+    pub const APN_SELECT: i32 = 38;
 }
 
 /// SMS (C9): [`SmsEntry::state`], the [`op::SMS_READ`] modes, the [`op::SMS_EDIT`] actions, [`SmsSettings::alert`].
@@ -396,6 +421,212 @@ impl LogEntry {
             number: Text { len, buf },
             why: b[51],
         })
+    }
+}
+
+/// (2.11, C10/D13) Mobile data: [`DataStatus`]'s values, [`op::SET_MODE`]'s modes, [`Apn`]'s fields.
+pub mod data {
+    /// arg 2 of STATUS/NOTIFY for [`super::Status::FULL_SIZE`] bytes (the extended reply and [`super::DataStatus`])
+    pub const STATUS: i32 = 2;
+
+    /// [`super::DataStatus::bearer`]: no data call (data off, not allowed now, or no service)
+    pub const OFF: u8 = 0;
+    pub const CONNECTING: u8 = 1;
+    /// at least one family is up ([`super::DataStatus::v4`], [`super::DataStatus::v6`])
+    pub const UP: u8 = 2;
+    /// the last try failed ([`super::DataStatus::reason`]); MODEMD tries again later
+    pub const FAILED: u8 = 3;
+
+    /// [`super::op::SET_MODE`], [`super::DataStatus::mode`]: the radio technologies the modem may use
+    pub const MODE_AUTO: u8 = 0;
+    pub const MODE_LTE_3G: u8 = 1;
+    pub const MODE_3G: u8 = 2;
+    pub const MODE_2G: u8 = 3;
+
+    /// [`super::Apn::auth`] (QMI WDS's authentication bits)
+    pub const AUTH_NONE: u8 = 0;
+    pub const AUTH_PAP: u8 = 1;
+    pub const AUTH_CHAP: u8 = 2;
+    pub const AUTH_PAP_CHAP: u8 = 3;
+
+    /// [`super::Apn::ip`] (QMI WDS's PDP types)
+    pub const IP_V4: u8 = 0;
+    pub const IP_V6: u8 = 2;
+    pub const IP_V4V6: u8 = 3;
+
+    /// The longest name, APN, user name or password (bytes; 3GPP's APN is at most 100).
+    pub const MAX_TEXT: usize = 100;
+    /// The profiles [`super::op::APN_LIST`] answers at most.
+    pub const MAX_APNS: usize = 16;
+    /// A buffer that holds [`MAX_APNS`] listed profiles.
+    pub const APN_LIST_ROOM: usize = MAX_APNS * (4 + 3 * (1 + MAX_TEXT));
+
+    /// NEOSET (neoui's Settings app).
+    pub const NEOSET_SID: u32 = 0xE000_2007;
+
+    /// Who may send a data op: the shell all of them (it owns the switches, the mode and the selected APN and replays
+    /// them); NEOSET the profile edits, so APN passwords never pass through the shell.
+    #[must_use]
+    pub fn caller_allowed(sid: u32, op: i32) -> bool {
+        use super::op;
+        match sid {
+            super::tone::SYSSTART_SID => (op::SET_DATA..=op::APN_SELECT).contains(&op),
+            NEOSET_SID => matches!(op, op::APN_LIST | op::APN_SAVE | op::APN_DELETE),
+            _ => false,
+        }
+    }
+}
+
+/// (2.11) The data bearer, after [`Protection`] in the [`data::STATUS`] reply: `{schema 1, bearer, flags (bit 0 v4 up,
+/// bit 1 v6 up, bit 2 data on, bit 3 roaming allowed), mode, reason (u16 LE), profile, reason type}`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DataStatus {
+    /// [`data`] `OFF`..`FAILED`
+    pub bearer: u8,
+    pub v4: bool,
+    pub v6: bool,
+    /// [`op::SET_DATA`] as MODEMD holds it
+    pub enabled: bool,
+    pub roaming: bool,
+    /// the `MODE_*` the modem applied
+    pub mode: u8,
+    /// why the last call ended or failed: QMI WDS's verbose call end reason and its type (0, 0: none)
+    pub reason: u16,
+    pub reason_type: u8,
+    /// the selected profile, 0 = the modem's default
+    pub profile: u8,
+}
+
+impl DataStatus {
+    pub const SIZE: usize = 8;
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let r = self.reason.to_le_bytes();
+        let flags = self.v4 as u8
+            | (self.v6 as u8) << 1
+            | (self.enabled as u8) << 2
+            | (self.roaming as u8) << 3;
+        [
+            1,
+            self.bearer,
+            flags,
+            self.mode,
+            r[0],
+            r[1],
+            self.profile,
+            self.reason_type,
+        ]
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; Self::SIZE] = b.try_into().ok()?;
+        (b[0] == 1 && b[1] <= data::FAILED && b[2] < 16 && b[3] <= data::MODE_2G).then_some(Self {
+            bearer: b[1],
+            v4: b[2] & 1 != 0,
+            v6: b[2] & 2 != 0,
+            enabled: b[2] & 4 != 0,
+            roaming: b[2] & 8 != 0,
+            mode: b[3],
+            reason: u16::from_le_bytes([b[4], b[5]]),
+            profile: b[6],
+            reason_type: b[7],
+        })
+    }
+}
+
+/// (2.11) One 3GPP data profile (APN) on the modem: [`op::APN_LIST`]'s records and [`op::APN_SAVE`]'s argument.
+/// `{id, flags (bit 0 the modem's default, bit 1 selected, bit 2 has a password, bit 3 a password follows), auth, ip}`,
+/// then the name, the APN, the user name and (APN_SAVE only) the password, each a length byte and UTF-8.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Apn<'a> {
+    /// the modem's profile index; 0 in APN_SAVE creates one
+    pub id: u8,
+    /// listed: the modem's default profile (what [`op::APN_SELECT`] 0 uses)
+    pub is_default: bool,
+    /// listed: the selected one ([`DataStatus::profile`])
+    pub selected: bool,
+    /// listed: a password is stored (it is never sent back)
+    pub has_password: bool,
+    /// [`data`] `AUTH_*`
+    pub auth: u8,
+    /// [`data`] `IP_*`
+    pub ip: u8,
+    pub name: &'a str,
+    pub apn: &'a str,
+    pub user: &'a str,
+    /// APN_SAVE only: `Some` replaces the stored password (`""`: none), `None` keeps it. Never written by
+    /// [`Apn::write`], never logged.
+    pub password: Option<&'a str>,
+}
+
+impl<'a> Apn<'a> {
+    /// The longest record.
+    pub const MAX_LEN: usize = 4 + 4 * (1 + data::MAX_TEXT);
+
+    /// As [`op::APN_LIST`] sends it, without a password whatever `password` holds; `None` if it doesn't fit or a text
+    /// is too long.
+    pub fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.encode(out, None)
+    }
+
+    /// As [`op::APN_SAVE`] takes it: with the password when there is one to change.
+    pub fn write_save(&self, out: &mut [u8]) -> Option<usize> {
+        self.encode(out, self.password)
+    }
+
+    fn encode(&self, out: &mut [u8], password: Option<&str>) -> Option<usize> {
+        let flags = self.is_default as u8
+            | (self.selected as u8) << 1
+            | (self.has_password as u8) << 2
+            | (password.is_some() as u8) << 3;
+        let head = [self.id, flags, self.auth, self.ip];
+        out.get_mut(..4)?.copy_from_slice(&head);
+        let mut at = 4;
+        for t in [Some(self.name), Some(self.apn), Some(self.user), password]
+            .into_iter()
+            .flatten()
+        {
+            if t.len() > data::MAX_TEXT {
+                return None;
+            }
+            out.get_mut(at).map(|b| *b = t.len() as u8)?;
+            out.get_mut(at + 1..at + 1 + t.len())?
+                .copy_from_slice(t.as_bytes());
+            at += 1 + t.len();
+        }
+        Some(at)
+    }
+
+    /// One record from the start of `b`, and the bytes it took.
+    pub fn read(b: &'a [u8]) -> Option<(Self, usize)> {
+        let head = b.get(..4)?;
+        let (flags, auth, ip) = (head[1], head[2], head[3]);
+        if flags > 15
+            || auth > data::AUTH_PAP_CHAP
+            || !matches!(ip, data::IP_V4 | data::IP_V6 | data::IP_V4V6)
+        {
+            return None;
+        }
+        let mut at = 4;
+        let mut text = || -> Option<&'a str> {
+            let n = usize::from(*b.get(at)?);
+            let t = core::str::from_utf8(b.get(at + 1..at + 1 + n)?).ok()?;
+            at += 1 + n;
+            (n <= data::MAX_TEXT).then_some(t)
+        };
+        let (name, apn, user) = (text()?, text()?, text()?);
+        let password = if flags & 8 != 0 { Some(text()?) } else { None };
+        let a = Apn {
+            id: head[0],
+            is_default: flags & 1 != 0,
+            selected: flags & 2 != 0,
+            has_password: flags & 4 != 0,
+            auth,
+            ip,
+            name,
+            apn,
+            user,
+            password,
+        };
+        Some((a, at))
     }
 }
 
@@ -840,6 +1071,8 @@ pub struct Status {
     pub imei: Text,
     /// (2.9) only in the extended reply ([`Status::to_ext_bytes`])
     pub protection: Protection,
+    /// (2.11) only in the [`data::STATUS`] reply ([`Status::to_full_bytes`]); `None` from a 2.10 MODEMD
+    pub data: Option<DataStatus>,
 }
 
 /// v2.1's tail: the calls' presentations, the log revision, call waiting, the selected call's presentation.
@@ -854,6 +1087,8 @@ impl Status {
     pub const SIZE: usize = 110 + MAX_CALLS * 36 + V21 + V23 + V26;
     /// (2.9) [`Status::SIZE`] then [`Protection`]
     pub const EXT_SIZE: usize = Self::SIZE + Protection::SIZE;
+    /// (2.11) [`Status::EXT_SIZE`] then [`DataStatus`]
+    pub const FULL_SIZE: usize = Self::EXT_SIZE + DataStatus::SIZE;
 
     pub fn to_ext_bytes(&self) -> [u8; Self::EXT_SIZE] {
         let mut b = [0u8; Self::EXT_SIZE];
@@ -862,14 +1097,26 @@ impl Status {
         b
     }
 
+    /// (2.11) The extended reply then [`Status::data`] (a missing one as an off bearer).
+    pub fn to_full_bytes(&self) -> [u8; Self::FULL_SIZE] {
+        let mut b = [0u8; Self::FULL_SIZE];
+        b[..Self::EXT_SIZE].copy_from_slice(&self.to_ext_bytes());
+        b[Self::EXT_SIZE..].copy_from_slice(&self.data.unwrap_or_default().to_bytes());
+        b
+    }
+
     /// What a server wrote, by its length: [`Status::SIZE`] bytes (a 2.8 MODEMD, or no opt-in) has no protection;
-    /// [`Status::EXT_SIZE`] has it (or is refused whole). Any other length is refused.
+    /// [`Status::EXT_SIZE`] has it (or is refused whole); (2.11) [`Status::FULL_SIZE`] has it and [`Status::data`].
+    /// Any other length is refused.
     pub fn decode(b: &[u8]) -> Option<(Self, Option<Protection>)> {
         let mut s = Self::from_bytes(b)?;
         match b.len() {
             Self::SIZE => Some((s, None)),
-            Self::EXT_SIZE => {
-                s.protection = Protection::from_bytes(&b[Self::SIZE..])?;
+            Self::EXT_SIZE | Self::FULL_SIZE => {
+                s.protection = Protection::from_bytes(&b[Self::SIZE..Self::EXT_SIZE])?;
+                if b.len() == Self::FULL_SIZE {
+                    s.data = Some(DataStatus::from_bytes(&b[Self::EXT_SIZE..])?);
+                }
                 Some((s, Some(s.protection)))
             }
             _ => None,
@@ -1031,6 +1278,7 @@ impl Status {
             sms_senders: b[TAIL + V21 + 6],
             imei: text(v26 + (MAX_CALLS + 1) * 9)?,
             protection: Protection::default(),
+            data: None,
         })
     }
 }
@@ -1317,5 +1565,149 @@ mod tests {
         let mut bad = b;
         bad[18] = 33;
         assert_eq!(LogEntry::from_bytes(&bad), None);
+    }
+
+    #[test]
+    fn full_status_adds_the_bearer_after_the_protection() {
+        use super::*;
+        let d = DataStatus {
+            bearer: data::UP,
+            v4: true,
+            v6: true,
+            enabled: true,
+            roaming: false,
+            mode: data::MODE_LTE_3G,
+            reason: 0x0102,
+            reason_type: 6,
+            profile: 3,
+        };
+        let s = Status {
+            sim: sim::PRESENT,
+            pin_attempts: 3,
+            protection: Protection {
+                state: pin::DISABLED,
+                pin_id: pin::ID_PIN1,
+                epoch: 9,
+            },
+            data: Some(d),
+            ..Status::default()
+        };
+        let full = s.to_full_bytes();
+        assert_eq!(Status::FULL_SIZE, 549);
+        assert_eq!(&full[..Status::EXT_SIZE], &s.to_ext_bytes()[..]);
+        assert_eq!(
+            &full[Status::EXT_SIZE..],
+            &[1, data::UP, 0b0111, 1, 2, 1, 3, 6]
+        );
+        assert_eq!(Status::decode(&full), Some((s, Some(s.protection))));
+        // the 2.10 readers: the 533- and 541-byte decoders see no data
+        assert_eq!(Status::from_bytes(&full).map(|s| s.data), Some(None));
+        assert_eq!(
+            Status::decode(&full[..Status::EXT_SIZE]).map(|s| s.0.data),
+            Some(None)
+        );
+        assert!(Status::decode(&full[..Status::FULL_SIZE - 1]).is_none());
+        for (at, v) in [(541, 2), (542, 4), (543, 16), (544, 4)] {
+            let mut bad = full;
+            bad[at] = v;
+            assert!(Status::decode(&bad).is_none(), "byte {at} = {v}");
+        }
+        // a missing data status goes out as an off bearer
+        let off = Status { data: None, ..s }.to_full_bytes();
+        assert_eq!(
+            Status::decode(&off).unwrap().0.data,
+            Some(DataStatus::default())
+        );
+    }
+
+    #[test]
+    fn apn_records_round_trip_and_never_list_a_password() {
+        use super::*;
+        let a = Apn {
+            id: 2,
+            is_default: false,
+            selected: true,
+            has_password: true,
+            auth: data::AUTH_CHAP,
+            ip: data::IP_V4V6,
+            name: "Work",
+            apn: "internet.example",
+            user: "me",
+            password: Some("secret"),
+        };
+        let mut b = [0u8; Apn::MAX_LEN];
+        let n = a.write(&mut b).unwrap();
+        assert_eq!(n, 4 + 5 + 17 + 3);
+        assert!(!b[..n].windows(6).any(|w| w == b"secret"));
+        assert_eq!(
+            Apn::read(&b[..n]),
+            Some((
+                Apn {
+                    password: None,
+                    ..a
+                },
+                n
+            ))
+        );
+        let n = a.write_save(&mut b).unwrap();
+        assert_eq!(Apn::read(&b[..n]), Some((a, n)));
+        // an empty password clears it; no password keeps it
+        let clear = Apn {
+            password: Some(""),
+            ..a
+        };
+        let n = clear.write_save(&mut b).unwrap();
+        assert_eq!(Apn::read(&b[..n]).unwrap().0.password, Some(""));
+        // records follow each other in APN_LIST's buffer
+        let mut list = [0u8; data::APN_LIST_ROOM];
+        let n1 = a.write(&mut list).unwrap();
+        let def = Apn {
+            id: 1,
+            is_default: true,
+            apn: "",
+            ..Apn::default()
+        };
+        let n2 = def.write(&mut list[n1..]).unwrap();
+        let (first, used) = Apn::read(&list[..n1 + n2]).unwrap();
+        assert_eq!((first.id, used), (2, n1));
+        assert_eq!(Apn::read(&list[n1..n1 + n2]).map(|r| r.0), Some(def));
+        // too long, too small a buffer, bad fields
+        let long = "x".repeat(data::MAX_TEXT + 1);
+        assert_eq!(Apn { apn: &long, ..a }.write(&mut b), None);
+        assert_eq!(a.write(&mut b[..10]), None);
+        assert_eq!(Apn::read(&b[..3]), None);
+        let n = a.write(&mut b).unwrap();
+        for (at, v) in [(1, 16), (2, 4), (3, 1)] {
+            let mut bad = b;
+            bad[at] = v;
+            assert_eq!(Apn::read(&bad[..n]), None, "byte {at} = {v}");
+        }
+        assert_eq!(Apn::read(&b[..n - 1]), None);
+    }
+
+    #[test]
+    fn data_ops_callers() {
+        use super::data::{NEOSET_SID, caller_allowed};
+        use super::op;
+        use super::tone::{PHONE_SID, SYSSTART_SID};
+        for o in [
+            op::SET_DATA,
+            op::SET_MODE,
+            op::APN_LIST,
+            op::APN_SAVE,
+            op::APN_DELETE,
+            op::APN_SELECT,
+        ] {
+            assert!(caller_allowed(SYSSTART_SID, o));
+            assert!(!caller_allowed(PHONE_SID, o));
+        }
+        assert!(
+            caller_allowed(NEOSET_SID, op::APN_SAVE) && caller_allowed(NEOSET_SID, op::APN_LIST)
+        );
+        assert!(
+            !caller_allowed(NEOSET_SID, op::SET_DATA)
+                && !caller_allowed(NEOSET_SID, op::APN_SELECT)
+        );
+        assert!(!caller_allowed(SYSSTART_SID, op::CHANGE_PIN));
     }
 }
