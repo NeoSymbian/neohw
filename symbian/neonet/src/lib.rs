@@ -257,6 +257,15 @@ impl phy::TxToken for CellTx<'_> {
     }
 }
 
+impl Cell {
+    /// Drop the queued packets (counted: the network sent them).
+    fn drain(&mut self) {
+        while let Ok(n) = hal_link(sys::CELL_LINK, cell_link::READ, &mut self.rx, false) {
+            self.rx_bytes += n as u64;
+        }
+    }
+}
+
 impl phy::Device for Cell {
     type RxToken<'a> = Rx;
     type TxToken<'a> = CellTx<'a>;
@@ -402,15 +411,19 @@ impl Daemon {
                 IDLE_POLL_MS
             };
         }
-        if let Some(cell) = &mut self.cell {
-            let delay = cell.poll(now, &mut self.cdev);
-            if cell.status().state != State::Down {
+        match &mut self.cell {
+            Some(cell) if cell.status().state != State::Down => {
+                let delay = cell.poll(now, &mut self.cdev);
                 wait = wait.min(if self.cell_events {
                     delay
                 } else {
                     delay.min(LINKED_POLL_MS)
                 });
             }
+            // no stack reads the queue (before MODEMD's first CELL_LINK, after a down, a restarted NEONET): empty it,
+            // or the kernel completes every op 10 at once and the loop spins
+            _ if self.cell_events => self.cdev.drain(),
+            _ => {}
         }
         self.count_usage(now);
         self.finish_ready(now);
@@ -528,6 +541,14 @@ impl Daemon {
             p.msg.complete(err::NOT_READY);
             return None;
         };
+        // a stack that is not up is not polled, so its lookup would wait forever
+        if stack.status().state != State::Up
+            && let Wait::Resolve(_, q, _) = p.wait
+        {
+            stack.resolve_cancel(q);
+            p.msg.complete(err::NOT_READY);
+            return None;
+        }
         match &mut p.wait {
             Wait::Resolve(_, q, v12) => match stack.resolve_result(q) {
                 None => return Some(p), // still resolving

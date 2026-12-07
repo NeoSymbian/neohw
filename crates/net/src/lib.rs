@@ -441,7 +441,8 @@ impl Stack {
 
     /// Open a TCP connection to `to`: its id at once; [`Stack::connected`] says when it is up.
     pub fn connect(&mut self, to: SocketAddr) -> Result<usize, i32> {
-        if self.status.state != State::Up {
+        // no address of that family here (IPv6 on Wi-Fi): not ready, as with no link, rather than a bad argument
+        if !self.has(if to.is_ipv4() { family::V4 } else { family::V6 }) {
             return Err(err::NOT_READY);
         }
         let id = self.free()?;
@@ -776,6 +777,8 @@ mod tests {
             s.resolve("example.com", family::ANY).err(),
             Some(err::NOT_READY)
         );
+        s.set_static([127, 0, 0, 1], 8);
+        assert_eq!(s.connect(sa("[2001:db8::1]:80")), Err(err::NOT_READY));
     }
 
     #[test]
@@ -1037,6 +1040,59 @@ mod tests {
             assert_eq!(split_id(socket_id(iface, local)), Some((iface, local)));
         }
         assert_eq!(split_id(2 * MAX_SOCKETS), None);
+    }
+
+    /// Loopback with another MTU (the cellular link's, from CELL_LINK).
+    struct Mtu(Loopback, usize);
+
+    impl Device for Mtu {
+        type RxToken<'a> = <Loopback as Device>::RxToken<'a>;
+        type TxToken<'a> = <Loopback as Device>::TxToken<'a>;
+        fn receive(&mut self, t: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            self.0.receive(t)
+        }
+        fn transmit(&mut self, t: Instant) -> Option<Self::TxToken<'_>> {
+            self.0.transmit(t)
+        }
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut c = self.0.capabilities();
+            c.max_transmission_unit = self.1;
+            c
+        }
+    }
+
+    #[test]
+    fn a_new_mtu_keeps_the_sockets() {
+        let mut dev = Mtu(Loopback::new(Medium::Ip), 1500);
+        let mut s = Stack::new(&mut dev, None, 9, 0);
+        let link =
+            |s: &mut Stack, dev: &mut Mtu, now| s.set_link(dev, now, Some(v4(CELL4, 30)), None);
+        link(&mut s, &mut dev, 0);
+        let mut now = 0;
+        let poll = |s: &mut Stack, dev: &mut Mtu, now: &mut u64| {
+            s.poll(*now, dev);
+            *now += 10;
+        };
+        let l = s.listen(80).unwrap();
+        let c = s.connect(SocketAddr::new(ip(CELL4), 80)).unwrap();
+        let mut a = None;
+        while a.is_none() && now < 5000 {
+            poll(&mut s, &mut dev, &mut now);
+            a = s.accept(l);
+        }
+        let (a, _) = a.unwrap().unwrap();
+        dev.1 = 1280;
+        link(&mut s, &mut dev, now);
+        assert_eq!(s.mtu, 1280);
+        assert_eq!(s.send(a, b"after"), Ok(5), "the connection is still there");
+        let mut buf = [0u8; 8];
+        let mut got = None;
+        while got.is_none() && now < 10_000 {
+            poll(&mut s, &mut dev, &mut now);
+            got = s.recv(c, &mut buf);
+        }
+        assert_eq!(got, Some(Ok(5)));
+        assert_eq!(&buf[..5], b"after");
     }
 
     /// Answer the DNS query waiting on `srv` (a UDP socket on port 53): `None` gives NXDOMAIN; returns its type.
