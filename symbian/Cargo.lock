@@ -293,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "hub-ipc",
  "modem-ipc",
+ "net",
  "phone-rules",
  "qrtr",
  "sms",
@@ -313,6 +314,7 @@ dependencies = [
  "modem-ipc",
  "neoaudio",
  "neohw-sys",
+ "net",
 ]
 
 [[package]]

@@ -384,6 +384,7 @@ impl Router {
             .finish();
         self.send_must(p, qrtr::TYPE_DATA, IPA_PORT, dst, &ind);
         p.log(format_args!("ipa: handshake complete"));
+        self.events.push(Event::State(self.state())); // (C10) MODEMD may start data now
     }
 
     /// One QRTR packet from the modem.
@@ -783,6 +784,7 @@ impl Router {
             radio_enabled: self.radio_enabled,
             radio_failed: self.radio_failed,
             ipa_up: self.ipa_up,
+            ipa_ready: self.ipa_up && self.ipa.complete_sent,
         }
     }
     pub fn next_event(&mut self) -> Option<Event> {
@@ -975,8 +977,9 @@ impl hub_ipc::Bus for Connection<'_> {
                 Err(KERR_IN_USE)
             };
         }
-        // 0x24 IPA and 0x25 SSCTL are the hub's own clients; 0x26 is WIFID's WLFW client (S5), 0x28 GNSSD's LOC (GN1)
-        if !(0x20..=0x28).contains(&port) || matches!(port, 0x24 | 0x25) {
+        // 0x24 IPA, 0x25 SSCTL and 0x29 SLIMbus are the hub's own clients; 0x26 is WIFID's WLFW client (S5), 0x28
+        // GNSSD's LOC (GN1), 0x2a-0x2c MODEMD's WDS (v4, v6) and WDA (C10); up to 0x2f for later clients
+        if !(0x20..=0x2f).contains(&port) || matches!(port, 0x24 | 0x25 | SLIM_PORT) {
             return Err(KERR_ARGUMENT);
         }
         self.router.bindings.push((service, port));
@@ -1025,8 +1028,12 @@ fn trace(p: &mut dyn Platform, dir: &str, h: &Header, payload: &[u8]) {
     }
     let confirm = if h.confirm_rx != 0 { " confirm" } else { "" };
     match qmi::Msg::parse(payload) {
-        // a PIN-bearing UIM request: its header only, never its bytes
-        Some(m) if m.ty == qmi::REQUEST && hub_ipc::secret_request(m.id) => p.log(format_args!(
+        // a PIN-bearing UIM request, or an APN password (C10): its header only, never its bytes
+        Some(m)
+            if (m.ty == qmi::REQUEST && hub_ipc::secret_request(m.id))
+                || (m.ty == qmi::RESPONSE && hub_ipc::secret_response(m.id)) =>
+        {
+            p.log(format_args!(
             "{dir} data {}:{src} -> {}:{dst} {} B qmi type {} id {:#x} txn {}{confirm} (redacted)",
             h.src_node,
             h.dst_node,
@@ -1034,7 +1041,8 @@ fn trace(p: &mut dyn Platform, dir: &str, h: &Header, payload: &[u8]) {
             m.ty,
             m.id,
             m.txn
-        )),
+        ))
+        }
         Some(m) => p.log(format_args!(
             "{dir} data {}:{src} -> {}:{dst} {} B qmi type {} id {:#x} txn {}{confirm} {}",
             h.src_node,

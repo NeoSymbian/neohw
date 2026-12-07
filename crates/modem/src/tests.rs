@@ -1440,3 +1440,534 @@ fn no_selected_application_sends_nothing() {
     );
     assert_eq!(f.sent.len(), before);
 }
+
+// (C10) the data bearer
+mod bearer {
+    use super::*;
+    use crate::data::{WDA_PORT, WDS_V4, WDS_V6};
+    use modem_ipc::data as d;
+    const WDS_SRV: u32 = 60;
+    const WDA_SRV: u32 = 61;
+
+    /// The txn of the last request `id` our `port` sent, if any.
+    fn sent(f: &Fake, port: u32, id: u16) -> Option<u16> {
+        f.sent.iter().rev().find_map(|s| {
+            let (src, _, i, txn) = req(s);
+            (src == port && i == id).then_some(txn)
+        })
+    }
+    fn count(f: &Fake, port: u32, id: u16) -> usize {
+        f.sent
+            .iter()
+            .filter(|s| (req(s).0, req(s).2) == (port, id))
+            .count()
+    }
+    fn tlv_of(f: &Fake, port: u32, id: u16, t: u8) -> Option<Vec<u8>> {
+        f.sent.iter().rev().find_map(|s| {
+            let (h, pay) = qrtr::decode(s).unwrap();
+            let m = qmi::Msg::parse(pay).unwrap();
+            (h.src_port == port && m.id == id).then(|| m.tlv(t).map(<[u8]>::to_vec))?
+        })
+    }
+    fn answer(m: &mut Cellular, f: &mut Fake, port: u32, b: qmi::Builder) {
+        let srv = if port == WDA_PORT { WDA_SRV } else { WDS_SRV };
+        m.handle(f, &from_modem(qrtr::TYPE_DATA, srv, port, &b.finish()));
+    }
+    fn ok_to(m: &mut Cellular, f: &mut Fake, port: u32, id: u16) {
+        let txn = sent(f, port, id).expect("request sent");
+        answer(m, f, port, ok(txn, id));
+    }
+    fn serving(m: &mut Cellular, f: &mut Fake, roaming: bool) {
+        let ind = qmi::Builder::new(qmi::INDICATION, 1, nas::GET_SERVING_SYSTEM)
+            .tlv(1, &[1, 1, 1, 2, 1, 8])
+            .u8(0x10, u8::from(!roaming))
+            .finish();
+        m.handle(f, &from_modem(qrtr::TYPE_DATA, 51, NAS_PORT, &ind));
+    }
+    /// Registered on LTE (PS attached), IPA's handshake done, WDS and WDA up, data on.
+    fn ready() -> (Cellular, Fake) {
+        let (mut m, mut f) = (modem(), fake());
+        m.state.ipa_up = true;
+        m.state.ipa_ready = true;
+        m.time_asked = true;
+        m.handle(&mut f, &ns(NAS, 51));
+        serving(&mut m, &mut f, false);
+        m.handle(&mut f, &ns(wds::SERVICE, WDS_SRV));
+        m.handle(&mut f, &ns(wda::SERVICE, WDA_SRV));
+        m.set_data(true, false);
+        (m, f)
+    }
+    fn settings4() -> Vec<u8> {
+        qmi::Builder::new(qmi::RESPONSE, 0, 0)
+            .u32(0x1e, 0x0a00_0002)
+            .u32(0x20, 0x0a00_0001)
+            .u32(0x21, 0xffff_ff00)
+            .u32(0x15, 0x0808_0808)
+            .u32(0x29, 1400)
+            .finish()
+    }
+    /// One family from Bind Mux Data Port to its settings.
+    fn family_up(m: &mut Cellular, f: &mut Fake, port: u32, handle: u32) {
+        if sent(f, port, wds::BIND_MUX_DATA_PORT).is_some()
+            && sent(f, port, wds::SET_IP_FAMILY).is_none()
+        {
+            ok_to(m, f, port, wds::BIND_MUX_DATA_PORT);
+        }
+        if sent(f, port, wds::SET_IP_FAMILY).is_some()
+            && sent(f, port, wds::START_NETWORK).is_none()
+        {
+            ok_to(m, f, port, wds::SET_IP_FAMILY);
+        }
+        let txn = sent(f, port, wds::START_NETWORK).unwrap();
+        answer(m, f, port, ok(txn, wds::START_NETWORK).u32(0x01, handle));
+        let txn = sent(f, port, wds::GET_CURRENT_SETTINGS).unwrap();
+        let mut b = ok(txn, wds::GET_CURRENT_SETTINGS);
+        if port == WDS_V4 {
+            let s = settings4();
+            let src = qmi::Msg::parse(&s).unwrap();
+            for t in [0x1e, 0x20, 0x21, 0x15, 0x29] {
+                b = b.tlv(t, src.tlv(t).unwrap());
+            }
+        } else {
+            let mut a = [0u8; 17];
+            a[0] = 0x2a;
+            a[16] = 64;
+            b = b.tlv(0x25, &a);
+        }
+        answer(m, f, port, b);
+    }
+    fn up() -> (Cellular, Fake) {
+        let (mut m, mut f) = ready();
+        advance(&mut m, &mut f, 1000);
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        family_up(&mut m, &mut f, WDS_V4, 0x11);
+        family_up(&mut m, &mut f, WDS_V6, 0x66);
+        (m, f)
+    }
+    fn bearer(m: &Cellular) -> u8 {
+        m.status.data.unwrap().bearer
+    }
+
+    #[test]
+    fn brings_up_ipv4_and_ipv6_on_one_mux() {
+        let (mut m, mut f) = ready();
+        m.bind(&mut f).unwrap();
+        assert!(f.bound.contains(&(wds::SERVICE, WDS_V4)));
+        assert!(f.bound.contains(&(wds::SERVICE, WDS_V6)));
+        assert!(f.bound.contains(&(wda::SERVICE, WDA_PORT)));
+        // the profiles are read as soon as WDS is there
+        assert!(sent(&f, WDS_V4, wds::GET_PROFILE_LIST).is_some());
+        advance(&mut m, &mut f, 1000);
+        assert_eq!(bearer(&m), d::CONNECTING);
+        assert_eq!(
+            tlv_of(&f, WDA_PORT, wda::SET_DATA_FORMAT, 0x17).unwrap(),
+            [4, 0, 0, 0, 1, 0, 0, 0]
+        );
+        assert!(sent(&f, WDS_V4, wds::BIND_MUX_DATA_PORT).is_none());
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        assert_eq!(
+            tlv_of(&f, WDS_V6, wds::BIND_MUX_DATA_PORT, 0x11).unwrap(),
+            [1]
+        );
+        ok_to(&mut m, &mut f, WDS_V6, wds::BIND_MUX_DATA_PORT);
+        assert_eq!(tlv_of(&f, WDS_V6, wds::SET_IP_FAMILY, 0x01).unwrap(), [6]);
+        family_up(&mut m, &mut f, WDS_V4, 0x11);
+        assert_eq!(bearer(&m), d::CONNECTING, "IPv6 still on its way");
+        assert_eq!(m.link(), None);
+        family_up(&mut m, &mut f, WDS_V6, 0x66);
+        // no APN: the modem's default profile
+        assert_eq!(tlv_of(&f, WDS_V4, wds::START_NETWORK, 0x31), None);
+        assert_eq!(tlv_of(&f, WDS_V4, wds::START_NETWORK, 0x19).unwrap(), [4]);
+        let s = m.status.data.unwrap();
+        assert_eq!((s.bearer, s.v4, s.v6, s.enabled), (d::UP, true, true, true));
+        let l = m.link().unwrap();
+        assert!(l.up);
+        assert_eq!(l.mtu, 1400);
+        let v4 = l.v4.unwrap();
+        assert_eq!(
+            (v4.ip, v4.prefix, v4.gateway),
+            ([10, 0, 0, 2], 24, [10, 0, 0, 1])
+        );
+        assert_eq!(v4.dns[0], [8, 8, 8, 8]);
+        assert_eq!((l.v6.unwrap().ip[0], l.v6.unwrap().prefix), (0x2a, 64));
+    }
+
+    #[test]
+    fn one_family_is_enough() {
+        let (mut m, mut f) = ready();
+        advance(&mut m, &mut f, 1000);
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        family_up(&mut m, &mut f, WDS_V4, 0x11);
+        ok_to(&mut m, &mut f, WDS_V6, wds::BIND_MUX_DATA_PORT);
+        ok_to(&mut m, &mut f, WDS_V6, wds::SET_IP_FAMILY);
+        // the network gives no IPv6: call failed, verbose 3GPP reason 33
+        let txn = sent(&f, WDS_V6, wds::START_NETWORK).unwrap();
+        answer(
+            &mut m,
+            &mut f,
+            WDS_V6,
+            qmi::Builder::new(qmi::RESPONSE, txn, wds::START_NETWORK)
+                .result(14)
+                .tlv(0x11, &[6, 0, 33, 0]),
+        );
+        let s = m.status.data.unwrap();
+        assert_eq!((s.bearer, s.v4, s.v6), (d::UP, true, false));
+        assert!(m.link().unwrap().v6.is_none());
+    }
+
+    #[test]
+    fn a_drop_takes_the_bearer_down_and_it_comes_back_after_a_backoff() {
+        let (mut m, mut f) = up();
+        let ind = qmi::Builder::new(qmi::INDICATION, 0, wds::PACKET_STATUS_IND)
+            .tlv(0x01, &[1, 0])
+            .tlv(0x11, &[3, 0, 0xd2, 0x07])
+            .finish();
+        m.handle(&mut f, &from_modem(qrtr::TYPE_DATA, WDS_SRV, WDS_V6, &ind));
+        let s = m.status.data.unwrap();
+        assert_eq!((s.bearer, s.reason_type, s.reason), (d::FAILED, 3, 2002));
+        assert_eq!(m.link(), None);
+        // the other family's call is stopped, by its handle; the dropped one needs none
+        assert_eq!(
+            tlv_of(&f, WDS_V4, wds::STOP_NETWORK, 1).unwrap(),
+            0x11u32.to_le_bytes()
+        );
+        assert_eq!(count(&f, WDS_V6, wds::STOP_NETWORK), 0);
+        let starts = count(&f, WDS_V4, wds::START_NETWORK);
+        advance(&mut m, &mut f, 5000);
+        assert_eq!(count(&f, WDS_V4, wds::START_NETWORK), starts);
+        advance(&mut m, &mut f, 6001);
+        // bound and in its family already this generation: straight to Start Network, no data format again
+        assert_eq!(count(&f, WDS_V4, wds::START_NETWORK), starts + 1);
+        assert_eq!(count(&f, WDA_PORT, wda::SET_DATA_FORMAT), 1);
+        assert_eq!(count(&f, WDS_V4, wds::BIND_MUX_DATA_PORT), 1);
+        family_up(&mut m, &mut f, WDS_V4, 0x12);
+        family_up(&mut m, &mut f, WDS_V6, 0x67);
+        assert_eq!(bearer(&m), d::UP);
+        assert_eq!(m.status.data.unwrap().reason, 0);
+    }
+
+    #[test]
+    fn failures_back_off_longer_each_time() {
+        let (mut m, mut f) = ready();
+        advance(&mut m, &mut f, 1000);
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        let fail = |m: &mut Cellular, f: &mut Fake| {
+            for port in [WDS_V4, WDS_V6] {
+                if sent(f, port, wds::SET_IP_FAMILY).is_none() {
+                    ok_to(m, f, port, wds::BIND_MUX_DATA_PORT);
+                    ok_to(m, f, port, wds::SET_IP_FAMILY);
+                }
+                let txn = sent(f, port, wds::START_NETWORK).unwrap();
+                answer(
+                    m,
+                    f,
+                    port,
+                    qmi::Builder::new(qmi::RESPONSE, txn, wds::START_NETWORK).result(14),
+                );
+            }
+        };
+        fail(&mut m, &mut f);
+        assert_eq!(bearer(&m), d::FAILED);
+        let n = count(&f, WDS_V4, wds::START_NETWORK);
+        advance(&mut m, &mut f, 6000);
+        assert_eq!(count(&f, WDS_V4, wds::START_NETWORK), n + 1, "5 s");
+        fail(&mut m, &mut f);
+        advance(&mut m, &mut f, 15_000);
+        assert_eq!(count(&f, WDS_V4, wds::START_NETWORK), n + 1);
+        advance(&mut m, &mut f, 16_001);
+        assert_eq!(count(&f, WDS_V4, wds::START_NETWORK), n + 2, "then 10 s");
+    }
+
+    #[test]
+    fn roaming_needs_its_switch() {
+        let (mut m, mut f) = up();
+        serving(&mut m, &mut f, true);
+        advance(&mut m, &mut f, 2000);
+        assert_eq!(bearer(&m), d::OFF);
+        assert_eq!(m.link(), None);
+        assert_eq!(count(&f, WDS_V4, wds::STOP_NETWORK), 1);
+        assert_eq!(count(&f, WDS_V6, wds::STOP_NETWORK), 1);
+        let starts = count(&f, WDS_V4, wds::START_NETWORK);
+        advance(&mut m, &mut f, 60_000);
+        assert_eq!(
+            count(&f, WDS_V4, wds::START_NETWORK),
+            starts,
+            "refused while roaming"
+        );
+        m.set_data(true, true);
+        advance(&mut m, &mut f, 60_010);
+        assert_eq!(bearer(&m), d::CONNECTING);
+        assert_eq!(count(&f, WDS_V4, wds::START_NETWORK), starts + 1);
+        assert!(m.status.data.unwrap().roaming);
+    }
+
+    #[test]
+    fn airplane_and_data_off_take_it_down() {
+        let (mut m, mut f) = up();
+        m.airplane(&mut f, true).unwrap();
+        advance(&mut m, &mut f, 2000);
+        assert_eq!((bearer(&m), m.link()), (d::OFF, None));
+        assert_eq!(count(&f, WDS_V4, wds::STOP_NETWORK), 1);
+        let (mut m, mut f) = up();
+        m.set_data(false, false);
+        advance(&mut m, &mut f, 2000);
+        assert_eq!((bearer(&m), m.link()), (d::OFF, None));
+        assert!(!m.status.data.unwrap().enabled);
+        // without IPA's handshake nothing starts either
+        let (mut m, mut f) = ready();
+        m.state.ipa_ready = false;
+        advance(&mut m, &mut f, 1000);
+        assert_eq!(count(&f, WDA_PORT, wda::SET_DATA_FORMAT), 0);
+    }
+
+    #[test]
+    fn a_modem_restart_keeps_the_settings_and_starts_over() {
+        let (mut m, mut f) = up();
+        m.set_mode(&mut f, d::MODE_3G).unwrap();
+        m.event(
+            &mut f,
+            Event::Reset {
+                subsystem: hub_ipc::Subsystem::Mss,
+                generation: 2,
+            },
+        );
+        assert_eq!(m.link(), None);
+        let s = m.status.data.unwrap();
+        assert_eq!((s.bearer, s.enabled, s.mode), (d::OFF, true, d::MODE_3G));
+        // the lost SET_MODE completes; the mode goes again once NAS is back
+        assert_eq!(m.take_mode_done(), Some(0));
+        f.sent.clear();
+        m.handle(&mut f, &ns(NAS, 51));
+        assert_eq!(
+            tlv_of(&f, NAS_PORT, nas::SET_SYSTEM_SELECTION, 0x11).unwrap(),
+            [0x08, 0]
+        );
+        serving(&mut m, &mut f, false);
+        m.handle(&mut f, &ns(wds::SERVICE, WDS_SRV));
+        m.handle(&mut f, &ns(wda::SERVICE, WDA_SRV));
+        advance(&mut m, &mut f, 1000);
+        // a new generation: data format and binding again
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        assert!(sent(&f, WDS_V4, wds::BIND_MUX_DATA_PORT).is_some());
+        family_up(&mut m, &mut f, WDS_V4, 0x21);
+        family_up(&mut m, &mut f, WDS_V6, 0x22);
+        assert_eq!(bearer(&m), d::UP);
+    }
+
+    #[test]
+    fn wds_reappearing_drops_the_calls_without_stopping_them() {
+        let (mut m, mut f) = up();
+        m.handle(&mut f, &ns(wds::SERVICE, WDS_SRV));
+        assert_eq!((bearer(&m), m.link()), (d::FAILED, None));
+        assert_eq!(count(&f, WDS_V4, wds::STOP_NETWORK), 0);
+        advance(&mut m, &mut f, 1000);
+        assert_eq!(count(&f, WDS_V4, wds::BIND_MUX_DATA_PORT), 2, "bound again");
+    }
+
+    #[test]
+    fn a_late_start_answer_after_teardown_is_stopped() {
+        let (mut m, mut f) = ready();
+        advance(&mut m, &mut f, 1000);
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        ok_to(&mut m, &mut f, WDS_V4, wds::BIND_MUX_DATA_PORT);
+        ok_to(&mut m, &mut f, WDS_V4, wds::SET_IP_FAMILY);
+        let txn = sent(&f, WDS_V4, wds::START_NETWORK).unwrap();
+        m.set_data(false, false);
+        advance(&mut m, &mut f, 2000);
+        answer(
+            &mut m,
+            &mut f,
+            WDS_V4,
+            ok(txn, wds::START_NETWORK).u32(0x01, 0x99),
+        );
+        assert_eq!(
+            tlv_of(&f, WDS_V4, wds::STOP_NETWORK, 1).unwrap(),
+            0x99u32.to_le_bytes()
+        );
+        assert_eq!(bearer(&m), d::OFF);
+    }
+
+    #[test]
+    fn an_unanswered_bring_up_times_out_and_starts_over() {
+        let (mut m, mut f) = ready();
+        advance(&mut m, &mut f, 1000);
+        assert_eq!(count(&f, WDA_PORT, wda::SET_DATA_FORMAT), 1);
+        advance(&mut m, &mut f, 61_000);
+        assert_eq!(bearer(&m), d::FAILED);
+        advance(&mut m, &mut f, 66_001);
+        assert_eq!(count(&f, WDA_PORT, wda::SET_DATA_FORMAT), 2, "asked again");
+    }
+
+    #[test]
+    fn mode_is_sent_and_answered() {
+        let (mut m, mut f) = ready();
+        assert_eq!(m.set_mode(&mut f, 9), Err(KERR_ARGUMENT));
+        assert_eq!(
+            m.set_mode(&mut f, d::MODE_AUTO),
+            Ok(false),
+            "the modem's own"
+        );
+        assert_eq!(m.set_mode(&mut f, d::MODE_LTE_3G), Ok(true));
+        assert_eq!(m.set_mode(&mut f, d::MODE_2G), Err(KERR_IN_USE));
+        let txn = sent(&f, NAS_PORT, nas::SET_SYSTEM_SELECTION).unwrap();
+        assert_eq!(
+            tlv_of(&f, NAS_PORT, nas::SET_SYSTEM_SELECTION, 0x18).unwrap(),
+            [2, 0, 0, 0]
+        );
+        m.handle(
+            &mut f,
+            &from_modem(
+                qrtr::TYPE_DATA,
+                51,
+                NAS_PORT,
+                &qmi::Builder::new(qmi::RESPONSE, txn, nas::SET_SYSTEM_SELECTION)
+                    .result(0)
+                    .finish(),
+            ),
+        );
+        assert_eq!(m.take_mode_done(), Some(0));
+        assert_eq!(m.status.data.unwrap().mode, d::MODE_LTE_3G);
+        assert_eq!(m.set_mode(&mut f, d::MODE_3G), Ok(true));
+        let txn = sent(&f, NAS_PORT, nas::SET_SYSTEM_SELECTION).unwrap();
+        m.handle(
+            &mut f,
+            &from_modem(
+                qrtr::TYPE_DATA,
+                51,
+                NAS_PORT,
+                &qmi::Builder::new(qmi::RESPONSE, txn, nas::SET_SYSTEM_SELECTION)
+                    .result(3)
+                    .finish(),
+            ),
+        );
+        assert_eq!(m.take_mode_done(), Some(-1003));
+        assert_eq!(
+            m.status.data.unwrap().mode,
+            d::MODE_LTE_3G,
+            "the applied one"
+        );
+        // without IPA the modem stays voice-only: the mode waits
+        let (mut m, mut f) = (modem(), fake());
+        m.handle(&mut f, &ns(NAS, 51));
+        assert_eq!(m.set_mode(&mut f, d::MODE_3G), Ok(false));
+    }
+
+    fn profiles(m: &mut Cellular, f: &mut Fake) {
+        let txn = sent(f, WDS_V4, wds::GET_DEFAULT_PROFILE).unwrap();
+        answer(m, f, WDS_V4, ok(txn, wds::GET_DEFAULT_PROFILE).u8(0x01, 1));
+        let txn = sent(f, WDS_V4, wds::GET_PROFILE_LIST).unwrap();
+        answer(
+            m,
+            f,
+            WDS_V4,
+            ok(txn, wds::GET_PROFILE_LIST).tlv(0x01, &[2, 0, 1, 0, 0, 2, 0]),
+        );
+        // the answers come in any order
+        for (id, name, pw) in [(2u8, &b"Work"[..], &b"secret"[..]), (1, b"ucom", b"")] {
+            let txn = f
+                .sent
+                .iter()
+                .find_map(|s| {
+                    let (h, pay) = qrtr::decode(s).unwrap();
+                    let q = qmi::Msg::parse(pay).unwrap();
+                    (h.src_port == WDS_V4
+                        && q.id == wds::GET_PROFILE_SETTINGS
+                        && q.tlv(1) == Some(&[0, id][..]))
+                    .then_some(q.txn)
+                })
+                .unwrap();
+            answer(
+                m,
+                f,
+                WDS_V4,
+                ok(txn, wds::GET_PROFILE_SETTINGS)
+                    .tlv(0x10, name)
+                    .u8(0x11, 3)
+                    .tlv(0x14, b"internet")
+                    .tlv(0x1c, pw)
+                    .u8(0x1d, 0),
+            );
+        }
+    }
+    fn listed(m: &Cellular) -> Vec<(u8, bool, bool, bool, std::string::String)> {
+        let mut b = [0u8; d::APN_LIST_ROOM];
+        let (n, len) = m.apn_list(&mut b).unwrap();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < len {
+            let (a, k) = modem_ipc::Apn::read(&b[at..len]).unwrap();
+            assert_eq!(a.password, None);
+            out.push((
+                a.id,
+                a.is_default,
+                a.selected,
+                a.has_password,
+                a.name.into(),
+            ));
+            at += k;
+        }
+        assert_eq!(out.len(), n);
+        out
+    }
+
+    #[test]
+    fn apns_listed_saved_selected_and_deleted() {
+        let (mut m, mut f) = up();
+        assert_eq!(m.apn_list(&mut [0; 16]), Err(KERR_NOT_READY));
+        profiles(&mut m, &mut f);
+        assert_eq!(
+            listed(&m),
+            [
+                (1, true, true, false, "ucom".into()),
+                (2, false, false, true, "Work".into())
+            ]
+        );
+        assert!(f.logs.iter().all(|l| !l.contains("secret")));
+        // a new one; the password goes to the modem, never back
+        let a = modem_ipc::Apn {
+            auth: d::AUTH_PAP,
+            ip: d::IP_V4,
+            name: "Mine",
+            apn: "mine.example",
+            password: Some("hunter2"),
+            ..Default::default()
+        };
+        m.apn_save(&mut f, &a).unwrap();
+        assert_eq!(m.apn_save(&mut f, &a), Err(KERR_IN_USE));
+        assert_eq!(
+            tlv_of(&f, WDS_V4, wds::CREATE_PROFILE, 0x1c).unwrap(),
+            b"hunter2"
+        );
+        let txn = sent(&f, WDS_V4, wds::CREATE_PROFILE).unwrap();
+        answer(
+            &mut m,
+            &mut f,
+            WDS_V4,
+            ok(txn, wds::CREATE_PROFILE).tlv(0x01, &[0, 3]),
+        );
+        assert_eq!(m.take_apn_done(), Some(3));
+        assert!(f.logs.iter().all(|l| !l.contains("hunter2")));
+        assert_eq!(
+            m.apn_save(&mut f, &modem_ipc::Apn { id: 9, ..a }),
+            Err(-1),
+            "unknown id"
+        );
+        // selecting a profile restarts the bearer with it
+        let stops = count(&f, WDS_V4, wds::STOP_NETWORK);
+        assert_eq!(m.apn_select(&mut f, 7), Err(-1));
+        m.apn_select(&mut f, 2).unwrap();
+        assert_eq!(count(&f, WDS_V4, wds::STOP_NETWORK), stops + 1);
+        advance(&mut m, &mut f, 2000);
+        assert_eq!(tlv_of(&f, WDS_V4, wds::START_NETWORK, 0x31).unwrap(), [2]);
+        assert_eq!(m.status.data.unwrap().profile, 2);
+        // the default can't go; deleting the selected one goes back to the default
+        assert_eq!(m.apn_delete(&mut f, 1), Err(-21));
+        m.apn_delete(&mut f, 2).unwrap();
+        let txn = sent(&f, WDS_V4, wds::DELETE_PROFILE).unwrap();
+        answer(&mut m, &mut f, WDS_V4, ok(txn, wds::DELETE_PROFILE));
+        assert_eq!(m.take_apn_done(), Some(0));
+        assert_eq!(m.status.data.unwrap().profile, 0);
+        // and the list is read again
+        assert!(count(&f, WDS_V4, wds::GET_PROFILE_LIST) >= 3);
+    }
+}

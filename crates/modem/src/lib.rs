@@ -11,10 +11,13 @@ pub use phone_rules;
 pub use qrtr::qmi;
 pub use sms;
 pub mod calllog;
+pub mod data;
 pub mod messages;
 pub mod nas;
 pub mod uim;
 pub mod voice;
+pub mod wda;
+pub mod wds;
 pub mod wms;
 const MODEM_NODE: u32 = 0;
 const DMS: u32 = 2;
@@ -22,13 +25,19 @@ const UIM: u32 = 11;
 const NAS: u32 = nas::SERVICE;
 const VOICE: u32 = voice::SERVICE;
 const WMS: u32 = wms::SERVICE;
-/// Our QMI clients: (service, our port)
-const CLIENTS: [(u32, u32); 5] = [
+const WDS: u32 = wds::SERVICE;
+const WDA: u32 = wda::SERVICE;
+pub(crate) const NAS_PORT: u32 = 0x22;
+/// Our QMI clients: (service, our port); (C10) two WDS clients, one per IP family
+const CLIENTS: [(u32, u32); 8] = [
     (DMS, 0x20),
     (UIM, 0x21),
-    (NAS, 0x22),
+    (NAS, NAS_PORT),
     (VOICE, 0x23),
     (WMS, 0x27),
+    (WDS, data::WDS_V4),
+    (WDS, data::WDS_V6),
+    (WDA, data::WDA_PORT),
 ];
 /// A part with the modem this long without an answer has failed.
 const SMS_SEND_MS: u64 = 60_000;
@@ -73,8 +82,11 @@ pub struct Cellular {
     last_poll: u64,
     /// (final END observed, next read-only NAS query), bounded to 30 seconds.
     post_call: Option<(u64, u64)>,
-    /// NAS circuit-switched attach, for the log
+    /// NAS circuit-switched attach, for the log; (C10) packet-switched attach, for data
     cs: u8,
+    ps: u8,
+    /// (C10, D13) the data bearer, the mode and the APN profiles; MODEMD persists the user's settings
+    pub data: data::Data,
     selection_sent: bool,
     command: Option<(u32, u16, u16, u64)>,
     now: u64,
@@ -179,6 +191,8 @@ impl Cellular {
             last_poll: 0,
             post_call: None,
             cs: 0,
+            ps: 0,
+            data: data::Data::default(),
             selection_sent: false,
             command: None,
             now: 0,
@@ -222,7 +236,7 @@ impl Cellular {
             Event::Packet {
                 src,
                 dst_port,
-                payload,
+                mut payload,
             } => {
                 if self
                     .clients
@@ -230,6 +244,7 @@ impl Cellular {
                     .any(|c| c.port == dst_port && c.dst == src)
                 {
                     self.client(p, dst_port, &payload);
+                    hub_ipc::wipe(&mut payload); // (C10) a profile's settings carry its password
                 } else {
                     p.log(format_args!(
                         "qrtr: {} bytes for unserved port {dst_port} from {}:{}, dropped",
@@ -278,9 +293,29 @@ impl Cellular {
         tlvs: &[(u8, &[u8])],
         must: bool,
     ) -> bool {
-        let Some(c) = self.clients.iter_mut().find(|c| c.service == service) else {
+        let Some(port) = self
+            .clients
+            .iter()
+            .find(|c| c.service == service)
+            .map(|c| c.port)
+        else {
             return false;
         };
+        let sent = self.port_request(p, port, id, tlvs, must).is_some();
+        must || sent
+    }
+
+    /// A request from our client on `port`: its transaction once sent (or, `must`, queued); None without the client
+    /// or when the transport refused it.
+    pub(crate) fn port_request(
+        &mut self,
+        p: &mut dyn Bus,
+        port: u32,
+        id: u16,
+        tlvs: &[(u8, &[u8])],
+        must: bool,
+    ) -> Option<u16> {
+        let c = self.clients.iter_mut().find(|c| c.port == port)?;
         c.txn = c.txn.wrapping_add(1).max(1);
         let mut b = qmi::Builder::new(qmi::REQUEST, c.txn, id);
         for (t, v) in tlvs {
@@ -290,11 +325,11 @@ impl Cellular {
             c.pending.remove(0); // never answered: forget the oldest
         }
         c.pending.push((c.txn, id));
-        let (port, dst) = (c.port, c.dst);
+        let (txn, dst) = (c.txn, c.dst);
         let mut packet = b.finish();
         let sent = p.send(port, dst, &packet, must);
-        hub_ipc::wipe(&mut packet); // it may carry a SIM PIN
-        must || sent
+        hub_ipc::wipe(&mut packet); // it may carry a SIM PIN or an APN password
+        (must || sent).then_some(txn)
     }
 
     /// The first requests once the modem announces a service we are a client of.
@@ -304,19 +339,18 @@ impl Cellular {
         {
             return;
         }
-        let Some(&(_, port)) = CLIENTS.iter().find(|c| c.0 == s.service) else {
-            return;
-        };
         let dst = (s.node, s.port);
-        match self.clients.iter_mut().find(|c| c.service == s.service) {
-            Some(c) => c.dst = dst,
-            None => self.clients.push(Client {
-                service: s.service,
-                dst,
-                port,
-                txn: 0,
-                pending: Vec::new(),
-            }),
+        for &(_, port) in CLIENTS.iter().filter(|c| c.0 == s.service) {
+            match self.clients.iter_mut().find(|c| c.port == port) {
+                Some(c) => c.dst = dst,
+                None => self.clients.push(Client {
+                    service: s.service,
+                    dst,
+                    port,
+                    txn: 0,
+                    pending: Vec::new(),
+                }),
+            }
         }
         match s.service {
             DMS => {
@@ -332,7 +366,10 @@ impl Cellular {
                 self.request_must(p, NAS, nas::REGISTER_INDICATIONS, &nas::INDICATIONS);
                 self.request(p, NAS, nas::GET_SERVING_SYSTEM, &[]);
                 self.request(p, NAS, nas::GET_SIGNAL_INFO, &[]);
+                self.nas_mode(p);
             }
+            WDS => self.wds_up(p),
+            WDA => self.wda_up(),
             VOICE => {
                 self.request_must(p, VOICE, voice::INDICATION_REGISTER, &voice::INDICATIONS);
             }
@@ -1175,14 +1212,22 @@ impl Cellular {
                 };
                 c.pending.remove(k);
                 self.response_seen = true;
-                self.response(p, service, &m);
+                if matches!(service, WDS | WDA) {
+                    self.data_message(p, port, &m);
+                } else {
+                    self.response(p, service, &m);
+                }
             }
+            qmi::INDICATION if matches!(service, WDS | WDA) => self.data_message(p, port, &m),
             qmi::INDICATION => self.indication(p, service, &m),
             _ => {}
         }
     }
 
     fn response(&mut self, p: &mut dyn Bus, service: u32, m: &qmi::Msg) {
+        if service == NAS && m.id == nas::SET_SYSTEM_SELECTION && self.mode_answer(p, m) {
+            return;
+        }
         if service == UIM && matches!(m.id, uim::SET_PIN_PROTECTION | uim::CHANGE_PIN) {
             self.pin_answer(p, m);
             return;
@@ -1522,6 +1567,7 @@ impl Cellular {
             ));
         }
         self.cs = s.cs;
+        self.ps = s.ps;
         self.status.reg = s.reg;
         self.status.rat = s.rat;
         let registered = matches!(s.reg, modem_ipc::reg::HOME | modem_ipc::reg::ROAMING);
@@ -1633,6 +1679,7 @@ impl Cellular {
     }
     pub fn tick(&mut self, p: &mut dyn Bus, now_ms: u64) {
         self.call_watch(p, now_ms);
+        self.data_tick(p);
         if let Some((id, _, _, since)) = self.sms_in_flight
             && now_ms.saturating_sub(since) >= SMS_SEND_MS
         {
@@ -1689,6 +1736,7 @@ impl Cellular {
             core::mem::take(&mut self.sms_out),
         );
         let state = self.state;
+        let data = core::mem::take(&mut self.data).restarted();
         // (D11) a restart loses the card's answer to a PIN request; the card is read anew, under a new epoch
         let pin_done = self
             .pin_done
@@ -1697,6 +1745,8 @@ impl Cellular {
         self.pin_done = pin_done;
         self.status.protection.epoch = old.protection.epoch.wrapping_add(1).max(1);
         self.state = state;
+        self.data = data;
+        self.data_status();
         self.sms = sms;
         self.sms_out = sms_out;
         self.log = log;

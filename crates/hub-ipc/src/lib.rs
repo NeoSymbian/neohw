@@ -24,9 +24,16 @@ pub fn wipe(b: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// QMI UIM requests that carry a PIN (Set PIN Protection, Verify, Unblock, Change): never dumped in a trace.
+/// QMI UIM requests that carry a PIN (Set PIN Protection, Verify, Unblock, Change): never dumped in a trace. The
+/// same ids cover QMI WDS's Create and Modify Profile (0x27, 0x28), which carry an APN password.
 pub fn secret_request(qmi_id: u16) -> bool {
     matches!(qmi_id, 0x25..=0x28)
+}
+
+/// (C10) QMI WDS Get Profile Settings (0x2B): its response may carry the APN password, so it is never dumped either
+/// (a UIM message with the same id only loses its trace).
+pub fn secret_response(qmi_id: u16) -> bool {
+    qmi_id == 0x2b
 }
 
 /// Secure IDs (= UID3, `exes.txt`) of the NeoHub clients and of HWHUB itself.
@@ -41,9 +48,10 @@ pub mod sid {
 /// PINs, so no other process may reach it (or any modem service) by binding it first.
 pub fn service_owner(service: u32) -> Option<u32> {
     match service {
-        2 | 3 | 5 | 9 | 11 => Some(sid::MODEMD), // DMS, NAS, WMS, VOICE, UIM
-        16 => Some(sid::GNSSD),                  // LOC
-        69 => Some(sid::WIFID),                  // WLFW
+        // WDS, DMS, NAS, WMS, VOICE, UIM, WDA (C10's data bearer)
+        1 | 2 | 3 | 5 | 9 | 11 | 0x1a => Some(sid::MODEMD),
+        16 => Some(sid::GNSSD), // LOC
+        69 => Some(sid::WIFID), // WLFW
         _ => None,
     }
 }
@@ -70,6 +78,8 @@ pub struct State {
     pub radio_enabled: bool,
     pub radio_failed: bool,
     pub ipa_up: bool,
+    /// (C10) the IPA QMI handshake with this modem generation completed (INIT_COMPLETE sent): data may start
+    pub ipa_ready: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

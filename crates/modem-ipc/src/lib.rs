@@ -37,9 +37,9 @@
 //!   number hashes; MODEMD then holds a call's ring and vibration (favourites and repeat callers excepted) and a new
 //!   message's buzz and tone (`phone_rules::alert`). A 2.9 MODEMD answers KErrNotSupported (-5): everything rings.
 //! - v2.11 (C10, D13): mobile data ([`data`]). The shell sends [`op::SET_DATA`], [`op::SET_MODE`] and
-//!   [`op::APN_SELECT`] at every connect and change (MODEMD keeps them in memory, data off until then); NEOSET lists,
-//!   saves and deletes the APN profiles ([`Apn`], kept by the modem) directly, so a password never passes through the
-//!   shell. [`op::STATUS`] and [`op::NOTIFY`] with arg 2 = [`data::STATUS`] write [`Status::FULL_SIZE`] bytes: the
+//!   [`op::APN_SELECT`] at every connect and change (MODEMD keeps them in settings.bin, data off until the first);
+//!   NEOSET lists, saves and deletes the APN profiles ([`Apn`], kept by the modem) directly, so a password never
+//!   passes through the shell. [`op::STATUS`] and [`op::NOTIFY`] with arg 2 = [`data::STATUS`] write [`Status::FULL_SIZE`] bytes: the
 //!   extended reply, then [`DataStatus`]. A 2.10 MODEMD answers that with the 533 bytes: decode by length. A 2.10
 //!   MODEMD answers the new ops KErrNotSupported (-5).
 //!
@@ -857,12 +857,25 @@ pub mod saved {
         pub c8: Option<(u8, u8)>,
         /// the ringtone and the message tone, when the record carries them
         pub tones: Option<(u8, u8)>,
+        /// (2.11) mobile data, when the record carries it
+        pub data: Option<Data>,
+    }
+
+    /// (2.11) What MODEMD keeps of [`super::op::SET_DATA`], [`super::op::SET_MODE`] and [`super::op::APN_SELECT`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Data {
+        pub enabled: bool,
+        pub roaming: bool,
+        pub mode: u8,
+        pub profile: u8,
     }
 
     /// The record to save: C8's nine bytes, then the tones' byte when a tone isn't the built-in one (any MODEMD reads
-    /// it, an older build after a rollback too). The bytes are `.0[..len]`, `len` the `.1`.
+    /// it, an older build after a rollback too), then (2.11) the data settings `{flags (bit 0 on, bit 1 roaming),
+    /// mode, profile}` after the tones' byte. A 2.10 MODEMD after a rollback takes that 13-byte record as damaged: it
+    /// keeps it as settings.bad and starts from the defaults. The bytes are `.0[..len]`, `len` the `.1`.
     #[must_use]
-    pub fn encode(s: &Saved) -> ([u8; 10], usize) {
+    pub fn encode(s: &Saved) -> ([u8; 13], usize) {
         let (clir, days) = s.c8.unwrap_or((0, 30));
         let (ring, message) = s.tones.unwrap_or((0, 0));
         let mut b = [
@@ -876,11 +889,20 @@ pub mod saved {
             clir,
             days,
             0,
+            0,
+            0,
+            0,
         ];
+        b[9] = ring | message << 4;
+        if let Some(d) = s.data {
+            b[10] = u8::from(d.enabled) | u8::from(d.roaming) << 1;
+            b[11] = d.mode;
+            b[12] = d.profile;
+            return (b, 13);
+        }
         if (ring, message) == (super::tone::BUILT_IN, super::tone::BUILT_IN) {
             return (b, 9);
         }
-        b[9] = ring | message << 4;
         (b, 10)
     }
 
@@ -891,18 +913,33 @@ pub mod saved {
             [b'C', b'7', 1] if b.len() == 7 => 7,
             [b'C', b'8', 1] if b.len() == 9 => 8,
             [b'C', b'8', 1] if b.len() == 10 => 9,
+            [b'C', b'8', 1] if b.len() == 13 => 10,
             _ => return None,
+        };
+        let data = if kind == 10 {
+            if b[10] > 3 || b[11] > super::data::MODE_2G {
+                return None;
+            }
+            Some(Data {
+                enabled: b[10] & 1 != 0,
+                roaming: b[10] & 2 != 0,
+                mode: b[11],
+                profile: b[12],
+            })
+        } else {
+            None
         };
         if b[4] > 10 || (kind >= 8 && b[7] > 2) {
             return None;
         }
-        let tones = if kind == 9 {
+        let tones = if kind >= 9 {
             // the file never keeps the user's own sounds (`tone::persisted`): a record with one is damaged
             let t = super::tone::unpack(super::tone::PRESENT | i32::from(b[9])).ok()??;
             if super::tone::persisted(t) != t {
                 return None;
             }
-            Some(t)
+            // (2.11) the data record carries the byte always: the built-in tones read as none, as from C8
+            (t != (super::tone::BUILT_IN, super::tone::BUILT_IN)).then_some(t)
         } else {
             None
         };
@@ -915,6 +952,7 @@ pub mod saved {
             },
             c8: (kind >= 8).then(|| (b[7], b[8])),
             tones,
+            data,
         })
     }
 }
@@ -1297,6 +1335,7 @@ mod tests {
             },
             c8: Some((2, 90)),
             tones: Some((super::tone::TWO_BEEPS, super::tone::NONE)),
+            data: None,
         };
         let bytes = |s: &Saved| {
             let (b, n) = encode(s);
@@ -1334,6 +1373,34 @@ mod tests {
         assert_eq!(decode(&bad), None);
         assert_eq!(decode(&[b'C', b'9', 1, 0, 11, 0, 0, 0, 30, 0]), None);
         assert_eq!(decode(&bytes(&s)[..8]), None);
+        // (2.11) the data settings after the tones' byte, with the built-in tones too
+        let d = Data {
+            enabled: true,
+            roaming: false,
+            mode: super::data::MODE_3G,
+            profile: 4,
+        };
+        for tones in [None, s.tones] {
+            let with = Saved {
+                data: Some(d),
+                tones,
+                ..s
+            };
+            let b = bytes(&with);
+            assert_eq!(&b[9..], [b[9], 1, 2, 4]);
+            assert_eq!(decode(&b), Some(with));
+            assert_eq!(
+                decode(&b[..9]).unwrap().data,
+                None,
+                "what a 2.10 MODEMD reads of it: nothing"
+            );
+        }
+        let mut bad = bytes(&Saved { data: Some(d), ..s });
+        bad[11] = 4;
+        assert_eq!(decode(&bad), None);
+        bad[11] = 0;
+        bad[10] = 4;
+        assert_eq!(decode(&bad), None);
     }
 
     #[test]

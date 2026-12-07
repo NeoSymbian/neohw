@@ -809,11 +809,13 @@ fn closed_session_unbinds_ports_and_removes_its_outbox_requests() {
 }
 
 #[test]
-fn client_ports_are_0x20_to_0x28_without_the_hubs_own() {
+fn client_ports_are_0x20_to_0x2f_without_the_hubs_own() {
     use hub_ipc::Bus;
     let (mut r, mut f) = (modem(), fake());
     assert_eq!(r.bus(&mut f).bind(16, 0x28), Ok(()));
-    for port in [0x1f, 0x24, 0x25, 0x29] {
+    assert_eq!(r.bus(&mut f).bind(1, 0x2b), Ok(())); // C10: MODEMD's second WDS client
+    assert_eq!(r.bus(&mut f).bind(0x1a, 0x2f), Ok(()));
+    for port in [0x1f, 0x24, 0x25, 0x29, 0x30] {
         assert_eq!(
             r.bus(&mut f).bind(16, port),
             Err(KERR_ARGUMENT),

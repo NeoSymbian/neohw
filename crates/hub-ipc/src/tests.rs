@@ -10,6 +10,7 @@ fn snapshot() -> Snapshot {
             radio_enabled: true,
             radio_failed: false,
             ipa_up: true,
+            ipa_ready: true,
         },
         phase: phase::RECOVER,
         adsp: adsp::UP,
@@ -117,7 +118,9 @@ fn malformed_discriminants_and_status_are_rejected() {
     let mut state = encode_event(&Event::State(State::default()));
     state[4] = 16;
     assert!(decode_event(&state).is_none());
-    for (offset, value) in [(0, 32), (4, 9), (8, 5), (44, 256)] {
+    state[4] = 32; // (C10) ipa_ready
+    assert!(decode_event(&state).is_some());
+    for (offset, value) in [(0, 64), (4, 9), (8, 5), (44, 256)] {
         let mut b = snapshot().to_bytes();
         b[offset..offset + 4].copy_from_slice(&u32::to_le_bytes(value));
         assert!(Snapshot::from_bytes(&b).is_none());
@@ -215,6 +218,8 @@ fn only_the_owning_daemon_reaches_a_service() {
     assert_eq!(service_owner(2), Some(sid::MODEMD));
     assert_eq!(service_owner(16), Some(sid::GNSSD));
     assert_eq!(service_owner(69), Some(sid::WIFID));
+    assert_eq!(service_owner(1), Some(sid::MODEMD)); // WDS (C10)
+    assert_eq!(service_owner(0x1a), Some(sid::MODEMD)); // WDA
     assert_eq!(service_owner(0x1234), None);
 }
 
