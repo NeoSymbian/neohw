@@ -1862,8 +1862,9 @@ mod bearer {
             WDS_V4,
             ok(txn, wds::GET_PROFILE_LIST).tlv(0x01, &[2, 0, 1, 0, 0, 2, 0]),
         );
-        // the answers come in any order
-        for (id, name, pw) in [(2u8, &b"Work"[..], &b"secret"[..]), (1, b"ucom", b"")] {
+        // one read at a time, in the list's order (16 at once would crowd the bearer's requests out)
+        assert_eq!(count(f, WDS_V4, wds::GET_PROFILE_SETTINGS), 1);
+        for (id, name, pw) in [(1u8, &b"ucom"[..], &b""[..]), (2, b"Work", b"secret")] {
             let txn = f
                 .sent
                 .iter()

@@ -66,7 +66,7 @@ enum ApnOp {
 
 #[derive(Debug, Default)]
 pub struct Data {
-    /// (op SET_DATA) mobile data on, roaming allowed; MODEMD keeps them in settings.bin
+    /// (op SET_DATA) mobile data on, roaming allowed; in memory only, the shell replays them at every connect
     pub enabled: bool,
     pub roaming: bool,
     /// (op SET_MODE) the `MODE_*` the user wants
@@ -86,7 +86,8 @@ pub struct Data {
     mode_txn: Option<(u16, u8, u64)>,
     mode_applied: Option<u8>,
     mode_done: Option<i32>,
-    /// the profiles as last read, the modem's default one; a reading in progress (list, settings reads, results)
+    /// the profiles as last read, the modem's default one; a reading in progress (list, the settings reads still to
+    /// do, one at a time: `reads[0]` is in flight, results)
     profiles: Vec<wds::Profile>,
     profiles_read: bool,
     default_profile: Option<u8>,
@@ -153,6 +154,7 @@ impl Cellular {
         if mode == self.data.mode_applied.unwrap_or(data::MODE_AUTO) {
             return Ok(false);
         }
+        self.data.mode_done = None; // an earlier, unheld outcome (NAS's own re-apply) isn't this request's
         Ok(self.apply_mode(p))
     }
 
@@ -295,6 +297,7 @@ impl Cellular {
     fn apn_sent(&mut self, sent: Option<u16>, op: ApnOp) -> Result<(), i32> {
         let txn = sent.ok_or(KERR_NOT_READY)?;
         self.data.apn_op = Some((txn, op, self.now));
+        self.data.apn_done = None; // an outcome nobody took (its caller left) isn't this request's
         Ok(())
     }
 
@@ -663,19 +666,13 @@ impl Cellular {
                 self.data.list_txn = None;
                 self.data.loading.clear();
                 if ok {
-                    for id in wds::listed(m).into_iter().take(data::MAX_APNS) {
-                        if let Some(txn) = self.port_request(
-                            p,
-                            WDS_V4,
-                            wds::GET_PROFILE_SETTINGS,
-                            &refs(&wds::profile_id(id)),
-                            false,
-                        ) {
-                            self.data.reads.push((txn, id));
-                        }
-                    }
+                    self.data.reads = wds::listed(m)
+                        .into_iter()
+                        .take(data::MAX_APNS)
+                        .map(|id| (0, id))
+                        .collect();
                 }
-                self.profiles_loaded(p);
+                self.profile_read_next(p);
             }
             wds::GET_PROFILE_SETTINGS => {
                 let Some(k) = self.data.reads.iter().position(|r| r.0 == m.txn) else {
@@ -685,7 +682,7 @@ impl Cellular {
                 if let Some(pr) = wds::profile(m, id).filter(|_| ok) {
                     self.data.loading.push(pr);
                 }
-                self.profiles_loaded(p);
+                self.profile_read_next(p);
             }
             wds::CREATE_PROFILE | wds::MODIFY_PROFILE | wds::DELETE_PROFILE => {
                 let Some((_, op, _)) = self.data.apn_op.filter(|o| o.0 == m.txn) else {
@@ -722,6 +719,30 @@ impl Cellular {
             _ => return false,
         }
         true
+    }
+
+    /// The next profile's settings, one at a time: 16 at once would push the bearer's own requests out of the WDS
+    /// client's pending list (it keeps 16); when none is left, the list is complete.
+    fn profile_read_next(&mut self, p: &mut dyn Bus) {
+        while let Some(&(_, id)) = self.data.reads.first() {
+            let sent = self.port_request(
+                p,
+                WDS_V4,
+                wds::GET_PROFILE_SETTINGS,
+                &refs(&wds::profile_id(id)),
+                false,
+            );
+            match sent {
+                Some(txn) => {
+                    self.data.reads[0].0 = txn;
+                    return;
+                }
+                None => {
+                    self.data.reads.remove(0);
+                }
+            }
+        }
+        self.profiles_loaded(p);
     }
 
     /// The bearer uses this profile (0 = the default).

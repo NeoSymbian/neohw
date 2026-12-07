@@ -85,7 +85,7 @@ pub struct Cellular {
     /// NAS circuit-switched attach, for the log; (C10) packet-switched attach, for data
     cs: u8,
     ps: u8,
-    /// (C10, D13) the data bearer, the mode and the APN profiles; MODEMD persists the user's settings
+    /// (C10, D13) the data bearer, the mode and the APN profiles; the user's settings live in memory (the shell replays them)
     pub data: data::Data,
     selection_sent: bool,
     command: Option<(u32, u16, u16, u64)>,

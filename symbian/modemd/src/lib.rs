@@ -104,7 +104,6 @@ struct Changed {
     airplane: bool,
     ring: bool,
     c8: bool,
-    data: bool,
 }
 
 const SETTINGS_PATH: &str = "C:\\private\\e0003001\\settings.bin";
@@ -475,13 +474,6 @@ impl Daemon {
             // (2.8) the user's own sounds as the built-in tone: a 2.7 MODEMD refuses the record otherwise; the shell
             // sends them again after a restart
             tones: Some(modem_ipc::tone::persisted(self.tones)),
-            // (2.11) mobile data, the mode and the selected profile
-            data: self.modem.as_ref().map(|m| modem_ipc::saved::Data {
-                enabled: m.data.enabled,
-                roaming: m.data.roaming,
-                mode: m.data.mode,
-                profile: m.data.profile,
-            }),
         });
         sys::replace_private(
             "C:\\private\\e0003001\\",
@@ -555,11 +547,6 @@ impl Daemon {
         if let (false, Some((clir, days)), Some(m)) = (c.c8, saved.c8, &mut self.modem) {
             m.clir = i32::from(clir);
             m.log.days = days;
-        }
-        if let (false, Some(d), Some(m)) = (c.data, saved.data, &mut self.modem) {
-            m.set_data(d.enabled, d.roaming);
-            m.data.mode = d.mode;
-            m.data.profile = d.profile;
         }
         Ok(())
     }
@@ -1351,14 +1338,15 @@ impl Service for Daemon {
             op::SET_DATA => match &mut self.modem {
                 None => NOT_READY,
                 Some(m) => {
+                    // in memory only (2.11): the shell replays it at every connect, and settings.bin stays a
+                    // record a 2.10 MODEMD (the other slot, same C:) still reads
                     m.set_data(msg.int(0) != 0, msg.int(1) != 0);
                     dprintln!(
                         "[modemd] data {}, roaming {}",
                         msg.int(0) != 0,
                         msg.int(1) != 0
                     );
-                    self.changed.data = true;
-                    self.save_settings().err().unwrap_or(0)
+                    0
                 }
             },
             op::SET_MODE => {
@@ -1366,15 +1354,11 @@ impl Service for Daemon {
                     (None, _) => NOT_READY,
                     (_, Err(_)) => err::KERR_ARGUMENT,
                     (Some(m), Ok(mode)) => match m.set_mode(&mut Hal, mode) {
-                        Ok(sent) => {
-                            self.changed.data = true;
-                            let r = self.save_settings().err().unwrap_or(0);
-                            if sent && r == 0 {
-                                Self::hold(&mut self.mode_msg, *session, msg);
-                                return;
-                            }
-                            r
+                        Ok(true) => {
+                            Self::hold(&mut self.mode_msg, *session, msg);
+                            return;
                         }
+                        Ok(false) => 0,
                         Err(e) => e,
                     },
                 };
@@ -1437,8 +1421,7 @@ impl Service for Daemon {
                 (Some(m), Ok(id)) => match m.apn_select(&mut Hal, id) {
                     Ok(()) => {
                         dprintln!("[modemd] APN {} selected", id);
-                        self.changed.data = true;
-                        self.save_settings().err().unwrap_or(0)
+                        0
                     }
                     Err(e) => e,
                 },
