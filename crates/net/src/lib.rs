@@ -33,9 +33,11 @@ pub use smoltcp::socket::dns::QueryHandle;
 
 /// Sockets (TCP, listening, UDP) open at once, over all clients.
 pub const MAX_SOCKETS: usize = 24;
-/// Each TCP socket's receive and send buffer. shortcut: one size for every socket, make it a CONNECT argument when a
-/// bulk transfer needs more.
-const TCP_BUF: usize = 8 * 1024;
+/// Each TCP socket's receive and send buffer. The receive window caps a download at window / RTT: 8 KB gave ~57 KB/s
+/// over LTE's ~140 ms (C10e). 24 sockets x 80 KB fit NEONET's 3 MB heap (exes.txt). shortcut: one size for every
+/// socket, make it a CONNECT argument when a bulk transfer needs more.
+const TCP_RX_BUF: usize = 64 * 1024;
+const TCP_TX_BUF: usize = 16 * 1024;
 /// A connect gives up after this, and so does an established socket whose data goes unacknowledged.
 const TCP_TIMEOUT: Duration = Duration::from_secs(20);
 /// A closing socket is aborted after this, if the peer never finishes the close.
@@ -676,8 +678,8 @@ fn new_iface<D: Device + ?Sized>(
 
 fn new_tcp() -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; TCP_BUF]),
-        tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+        tcp::SocketBuffer::new(vec![0; TCP_RX_BUF]),
+        tcp::SocketBuffer::new(vec![0; TCP_TX_BUF]),
     );
     s.set_timeout(Some(TCP_TIMEOUT));
     s
