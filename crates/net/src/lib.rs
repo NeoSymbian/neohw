@@ -31,10 +31,11 @@ use smoltcp::wire::{
 
 pub use smoltcp::socket::dns::QueryHandle;
 
-/// Sockets (TCP, listening, UDP) open at once, over all clients.
-pub const MAX_SOCKETS: usize = 24;
+/// Sockets (TCP, listening, UDP) open at once on one interface, over all clients. A web page opens dozens, and a
+/// closed TCP socket keeps its slot until its close completes (up to CLOSE_LINGER_MS): 24 ran out on GitHub (WB7f).
+pub const MAX_SOCKETS: usize = 64;
 /// Each TCP socket's receive and send buffer. The receive window caps a download at window / RTT: 8 KB gave ~57 KB/s
-/// over LTE's ~140 ms (C10e). 24 sockets x 80 KB fit NEONET's 3 MB heap (exes.txt). shortcut: one size for every
+/// over LTE's ~140 ms (C10e). 2 interfaces x 64 sockets x 80 KB fit NEONET's 16 MB heap (exes.txt). shortcut: one size for every
 /// socket, make it a CONNECT argument when a bulk transfer needs more.
 const TCP_RX_BUF: usize = 64 * 1024;
 const TCP_TX_BUF: usize = 16 * 1024;
