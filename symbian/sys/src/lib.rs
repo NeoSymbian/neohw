@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod hub;
+pub mod mdt;
 
 use alloc::string::String;
 use alloc::vec;
@@ -48,6 +49,10 @@ pub const SLIM_START: i32 = 0x4e2a; // 0x4e29 is the kernel's ENeoHalCpuBoost
 /// (C10) the cellular data link, IPA's AP_MODEM_TX/RX endpoints with QMAP added and stripped by the kernel
 /// (`qcom_ipa.cpp`); a1 = the op number, a2 as WlanLink 0x4e1f's same op (NEONET sees bare IPv4/IPv6 packets)
 pub const CELL_LINK: i32 = 0x4e2b;
+/// (VN1-VN2) Venus, the video codec: an [`Io`] { op | segment << 8; offset; len; buf } (kernel `qcom_venus.h`):
+/// 0 .mdt (power on, PAS 9 init), 1 segment data, 2 authenticate and start, 3 state (written back), 4 stop,
+/// 5 vcodec0 power (offset 1 on, 0 off)
+pub const VENUS: i32 = 0x4e2c;
 /// [`CELL_LINK`]'s ops, numbered as WlanLink's
 pub mod cell_link {
     /// a2 = out TDes8: {endpoints ready, started, mux id}, a byte each

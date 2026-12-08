@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use e32::{dprintln, time};
+use sys::mdt::{Phdr, loadable, phdrs};
 use sys::{ADSP_LOAD, ADSP_STATE, CHAN_RECV, CHAN_SEND, Io, Vendor, fw_read, hal, hal_io};
 
 /// the kernel's receive rings: the ADSP's IPCRTR and APR
@@ -19,9 +20,6 @@ const STEP_BYTES: usize = 0x4_0000;
 const BOOT_TIMEOUT_MS: u64 = 15_000;
 /// AdspState step once the ADSP runs and its channels are open (qcom_adsp.cpp)
 const STEP_RUNNING: u32 = 3;
-
-/// (p_type, p_filesz, p_memsz, p_flags) of a program header
-type Phdr = (u32, u32, u32, u32);
 
 pub struct Load {
     /// vendor_a's `firmware/adsp.*`, or None: modem_a's `IMAGE/ADSP.*` through FwRead
@@ -71,26 +69,6 @@ pub fn processor_state() -> Result<[u32; 4], i32> {
     if r < 0 { Err(r) } else { Ok(s) }
 }
 
-/// The program headers of an ELF32 .mdt (only what the load needs).
-fn phdrs(mdt: &[u8]) -> Option<Vec<Phdr>> {
-    let w = |at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(mdt.get(at..at + 4)?.try_into().ok()?))
-    };
-    if mdt.get(..4)? != b"\x7fELF" {
-        return None;
-    }
-    let (phoff, phnum) = (
-        w(28)? as usize,
-        u16::from_le_bytes(mdt.get(44..46)?.try_into().ok()?) as usize,
-    );
-    (0..phnum)
-        .map(|i| {
-            let at = phoff + 32 * i;
-            Some((w(at)?, w(at + 16)?, w(at + 20)?, w(at + 24)?))
-        })
-        .collect()
-}
-
 /// modem_a's name for segment `seg` (FAT 8.3, as the 6T keeps it)
 fn image_segment(seg: usize) -> alloc::string::String {
     format!("IMAGE/ADSP.B{seg:02}")
@@ -106,11 +84,6 @@ fn image_file(path: &str) -> Result<Vec<u8>, i32> {
     let n = fw_read(path, 0, &mut d)?;
     d.truncate(n);
     Ok(d)
-}
-
-/// What the kernel copies: PT_LOAD, not the hash segment, with file data (its zero tail the kernel fills).
-fn loadable(p: &Phdr) -> bool {
-    p.0 == 1 && p.3 & (7 << 24) != 2 << 24 && p.1 > 0 && p.2 > 0
 }
 
 impl Adsp {
