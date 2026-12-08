@@ -404,17 +404,24 @@ impl Service for Daemon {
             }
             op::CONNECT => match msg.read8_vec(0).ok().and_then(|b| Connect::decode(&b)) {
                 Some(c) => {
-                    self.deaf = false; // the user asked: try once more
-                    let pmk = (!c.password.is_empty()).then(|| wpa::psk(&c.password, &c.ssid));
                     // the user picks the network, WIFID its access point (5 GHz when good); the row's AP
                     // when the latest scan lacks the name (a hidden network)
-                    let bssid = self
-                        .last
-                        .as_ref()
-                        .and_then(|s| s.best(&c.ssid))
-                        .map_or(c.bssid, |n| n.bssid);
-                    self.start(bssid, &c.ssid, pmk, now);
-                    err::KERR_NONE
+                    let best = self.last.as_ref().and_then(|s| s.best(&c.ssid));
+                    let bssid = best.map_or(c.bssid, |n| n.bssid);
+                    // no password: an open network, or (1.3) a secured one with its saved key
+                    let pmk = if c.password.is_empty() {
+                        self.saved.join_key(&c.ssid, best.is_none_or(|n| n.secured))
+                    } else {
+                        Some(Some(wpa::psk(&c.password, &c.ssid)))
+                    };
+                    match pmk {
+                        Some(pmk) => {
+                            self.deaf = false; // the user asked: try once more
+                            self.start(bssid, &c.ssid, pmk, now);
+                            err::KERR_NONE
+                        }
+                        None => err::KERR_NOT_FOUND, // no saved key: Settings asks for the password
+                    }
                 }
                 None => err::KERR_ARGUMENT,
             },

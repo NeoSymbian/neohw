@@ -6,7 +6,8 @@
 //! - [`op::LINK`] arg 0 = writable des8 of [`crate::kernel::LINK_SIZE`]: the kernel's link record; completes with
 //!   why the last join gave up ([`fail`], 0 = it didn't).
 //! - [`op::CONNECT`] arg 0 = des8 [`Connect`]: join that network of the latest scan (a password of 8..=63
-//!   characters, or none for an open network); a running join is left first.
+//!   characters, or none for an open network); a running join is left first. (1.3) No password for a secured network
+//!   joins it with its saved key (a tap after Disconnect); `KErrNotFound` if none is saved, and nothing changes.
 //! - [`op::LEAVE`] arg 0 = 1 to forget the network too. It isn't rejoined on its own until CONNECT.
 //! - [`op::RADIO`] arg 0 = Settings' Wi-Fi switch: off, nothing is joined or scanned on its own.
 //! - [`op::SAVED`] (1.1) arg 0 = writable des8, [`SAVED_SIZE`] holds any list: the remembered networks' names, newest
@@ -20,7 +21,7 @@ use alloc::vec::Vec;
 
 pub const NAME: &str = "NeoWifi";
 /// major, minor, build
-pub const VERSION: (i8, i8, i16) = (1, 2, 0);
+pub const VERSION: (i8, i8, i16) = (1, 3, 0);
 
 /// [`op::SAVED`]'s buffer: a count, then at most [`crate::kernel::Saved::MAX`] names of up to 32 bytes.
 pub const SAVED_SIZE: usize = 1 + crate::kernel::Saved::MAX * 33;
@@ -88,7 +89,7 @@ pub mod fail {
 pub struct Connect {
     pub bssid: [u8; 6],
     pub ssid: Vec<u8>,
-    /// empty = an open network
+    /// empty = an open network, or (1.3) a secured one's saved key
     pub password: Vec<u8>,
 }
 
