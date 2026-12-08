@@ -7,10 +7,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
-use e32::dprintln;
 use e32::server::{Message, Service};
 use e32::sys::err;
 use e32::sys::ipc::TVersion;
+use e32::{dprintln, time};
 use neoaudio::{self, Info, Stream, op, sink, state};
 
 /// MODEMD.EXE's UID3, the only client that may send [`op::CONTROL`].
@@ -103,9 +103,12 @@ impl Sound {
                 self.sink = sink::DSP;
                 self.clock_ms = now;
                 let slots = &mut self.slots;
-                a.media_feed(|out| {
-                    neoaudio::mix(slots.iter_mut().filter_map(|s| s.stream.as_mut()), out);
+                a.media_feed(|out, ch| {
+                    neoaudio::mix(slots.iter_mut().filter_map(|s| s.stream.as_mut()), out, ch);
                 });
+                // (1.2) the count's time, and the frames the ADSP still holds (every period is 20 ms at 48 kHz)
+                let dsp = (a.apr.media_in_flight() * apr::MEDIA_PERIOD / 2) as u32;
+                stamp(&mut self.slots, dsp);
                 let mic = a.rec_feed();
                 if !mic.is_empty() {
                     neoaudio::capture(self.streams(), &mic);
@@ -122,10 +125,11 @@ impl Sound {
                 self.clock_ms = now;
                 if !hold && ms > 0 {
                     let mut out = vec![0i16; (ms * u64::from(neoaudio::RATE) / 1000) as usize];
-                    neoaudio::mix(self.streams(), &mut out);
+                    neoaudio::mix(self.streams(), &mut out, 1);
                     // no ADSP path (QEMU, a call, the ringtone): recordings get silence, in real time
                     out.fill(0);
                     neoaudio::capture(self.streams(), &out);
+                    stamp(&mut self.slots, 0);
                 }
             }
         }
@@ -136,6 +140,16 @@ impl Sound {
 
     fn slot(&mut self, session: u32) -> Option<&mut Slot> {
         self.slots.iter_mut().find(|s| s.session == session)
+    }
+}
+
+/// (1.2) Pair each stream's frame count with the fast counter now; `dsp` = playback frames (48 kHz) still in the ADSP.
+/// shortcut: stamped at AUDIOD's step, not at the WRITE_DONE that freed the period (up to a step late); stamp in
+/// the APR receive path if the clock's steps stay over 2 ms (video-sync.md step 4's check).
+fn stamp(slots: &mut [Slot], dsp: u32) {
+    let now = time::fast_counter();
+    for st in slots.iter_mut().filter_map(|s| s.stream.as_mut()) {
+        st.stamp(now, if st.record { 0 } else { dsp });
     }
 }
 
@@ -327,7 +341,12 @@ impl Service for Sound {
                     ),
                     None => Info::default(),
                 };
-                msg.write8(0, &info.to_bytes(), 0)
+                // (1.2) a 1.0 client's descriptor takes the first 24 bytes; a shorter one fails as before
+                let n = msg
+                    .des_max_len(0)
+                    .unwrap_or(0)
+                    .clamp(Info::SIZE_1_0, Info::SIZE);
+                msg.write8(0, &info.to_bytes()[..n], 0)
                     .map_or_else(|e| e, |_| err::KERR_NONE)
             }
             op::ROUTE => {

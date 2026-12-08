@@ -137,12 +137,15 @@ impl CallAudio {
         Ok(())
     }
 
-    /// Media runs on the ADSP: fill every free period with `fill` (48 kHz mono), copy it into its range of the
-    /// kernel region, publish that range and send its ASM WRITE.
-    pub fn media_feed(&mut self, mut fill: impl FnMut(&mut [i16])) {
-        use apr::{self, MEDIA_PERIOD};
-        let mut pcm = [0i16; MEDIA_PERIOD / 2];
-        let mut bytes = [0u8; MEDIA_PERIOD];
+    /// Media runs on the ADSP: fill every free period with `fill` (48 kHz, its second argument the channels: 2 on
+    /// headphones, else 1), copy it into its range of the kernel region, publish that range and send its ASM WRITE.
+    pub fn media_feed(&mut self, mut fill: impl FnMut(&mut [i16], usize)) {
+        if self.apr.media_slot().is_none() {
+            return;
+        }
+        let (ch, period) = (self.apr.media_channels(), self.apr.media_period());
+        let mut pcm = alloc::vec![0i16; period / 2];
+        let mut bytes = alloc::vec![0u8; period];
         // on headphones the amps' volume does nothing: the media volume scales the PCM (the amps' -30..0 dB in 3 dB
         // steps, Q15)
         const GAIN: [i32; 11] = [
@@ -157,13 +160,13 @@ impl CallAudio {
             None
         };
         while let Some(slot) = self.apr.media_slot() {
-            fill(&mut pcm);
+            fill(&mut pcm, ch);
             if let Some(g) = gain {
                 for s in pcm.iter_mut() {
                     *s = ((i32::from(*s) * g) >> 15) as i16;
                 }
             }
-            for (b, s) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(pcm) {
+            for (b, s) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&pcm) {
                 *b = s.to_le_bytes();
             }
             let off = apr::Audio::media_offset(slot);
@@ -174,7 +177,7 @@ impl CallAudio {
                     Io {
                         a: 1,
                         b: off,
-                        len: MEDIA_PERIOD as u32,
+                        len: period as u32,
                         buf: bytes.as_ptr() as u32,
                     },
                 )
@@ -190,7 +193,7 @@ impl CallAudio {
                     Io {
                         a: 2,
                         b: off,
-                        len: MEDIA_PERIOD as u32,
+                        len: period as u32,
                         buf: 0,
                     },
                 )

@@ -201,14 +201,16 @@ pub fn convert(file: &[u8]) -> Result<Sound, WavError> {
     let mut r = Resampler::new(f.rate, RATE);
     let mut next = start;
     let mut src = || {
-        let v = (next < frames).then(|| mono(next));
+        let v = (next < frames).then(|| [mono(next); 2]);
         next += 1;
         v
     };
     // the resampler trails by one sample: its first output is the silence before the sound
     let _ = r.next(&mut src);
     while out.len() < n {
-        let Some(v) = r.next(&mut src) else { break };
+        let Some([v, _]) = r.next(&mut src) else {
+            break;
+        };
         out.push(v.clamp(-32_768, 32_767) as i16);
     }
     // cut short: fade the last 50 ms out, so the loop doesn't click
