@@ -14,9 +14,12 @@
 
 use crate::Endpoint;
 use crate::proto::{
-    ENDPOINT_SIZE, MAX_IO, NAME, STATUS_SIZE, Status, VERSION_MAJOR, decode_endpoint,
-    encode_endpoint, err, op,
+    ADDR_SIZE, CELL_LINK_SIZE, CellLink, ENDPOINT_SIZE, ENDPOINT6_SIZE, MAX_IO, NAME, STATUS_SIZE,
+    STATUS6_SIZE, Status, Status6, USAGE_MONTHS, USAGE_SIZE, UsageMonth, VERSION_MAJOR,
+    VERSION_MINOR, decode_addr, decode_any_endpoint, decode_endpoint, decode_usage,
+    encode_endpoint, encode_endpoint6, err, family, op, port_arg,
 };
+use core::net::{IpAddr, SocketAddr};
 use e32::ipc::{Session, TIpcArgs, TVersion};
 use e32::sys::{TPtr8, TPtrC8};
 
@@ -28,7 +31,7 @@ impl Net {
     pub fn connect() -> Result<Self, i32> {
         let v = TVersion {
             major: VERSION_MAJOR,
-            minor: 0,
+            minor: VERSION_MINOR,
             build: 0,
         };
         Session::connect(NAME, v).map(Net)
@@ -57,6 +60,70 @@ impl Net {
             return Err(err::GENERAL);
         }
         Ok(ip)
+    }
+
+    /// (1.2) The cellular link's IPv6 address (`KErrNotSupported` from a 1.1 server).
+    pub fn status6(&self) -> Result<Status6, i32> {
+        let mut b = [0u8; STATUS6_SIZE];
+        let mut d = TPtr8::new(&mut b);
+        let mut a = TIpcArgs::new();
+        a.des8(0, &mut d);
+        self.0.send_receive(op::STATUS6, &a)?;
+        let n = d.len();
+        Status6::decode(&b[..n]).ok_or(err::GENERAL)
+    }
+
+    /// (1.2) The address of `name` of the [`family`] wanted ([`family::ANY`]: IPv4 when it has both).
+    pub fn resolve_ip(&self, name: &str, family: u8) -> Result<IpAddr, i32> {
+        let n = TPtrC8::new(name.as_bytes());
+        let mut ip = [0u8; ADDR_SIZE];
+        let mut d = TPtr8::new(&mut ip);
+        let mut a = TIpcArgs::new();
+        a.desc8(0, &n).des8(1, &mut d).int(2, i32::from(family));
+        self.0.send_receive(op::RESOLVE, &a)?;
+        let n = d.len();
+        decode_addr(&ip[..n]).ok_or(err::GENERAL)
+    }
+
+    /// (1.2) [`Net::tcp_connect`] to an IPv4 or IPv6 address.
+    pub fn tcp_connect_to(&self, to: SocketAddr) -> Result<TcpStream<'_>, i32> {
+        let ip6 = match to.ip() {
+            IpAddr::V4(_) => [0; 16],
+            IpAddr::V6(ip) => ip.octets(),
+        };
+        let addr = TPtrC8::new(&ip6);
+        let mut a = TIpcArgs::new();
+        match to.ip() {
+            IpAddr::V4(ip) => a
+                .int(0, u32::from(ip) as i32)
+                .int(1, port_arg(to.port(), family::V4)),
+            IpAddr::V6(_) => a
+                .int(0, 0)
+                .int(1, port_arg(to.port(), family::V6))
+                .desc8(2, &addr),
+        };
+        let id = self.0.send_receive(op::CONNECT, &a)?;
+        Ok(TcpStream { net: self, id })
+    }
+
+    /// (1.2, MODEMD only) Tell NEONET the cellular link's state and addresses.
+    pub fn cell_link(&self, link: &CellLink) -> Result<(), i32> {
+        let b: [u8; CELL_LINK_SIZE] = link.encode();
+        let d = TPtrC8::new(&b);
+        let mut a = TIpcArgs::new();
+        a.desc8(0, &d);
+        self.0.send_receive(op::CELL_LINK, &a).map(drop)
+    }
+
+    /// (1.2) The cellular data used per month, newest (the current month) first, and how many months there are.
+    pub fn usage(&self) -> Result<([UsageMonth; USAGE_MONTHS], usize), i32> {
+        let mut b = [0u8; USAGE_SIZE];
+        let mut d = TPtr8::new(&mut b);
+        let mut a = TIpcArgs::new();
+        a.des8(0, &mut d);
+        self.0.send_receive(op::USAGE, &a)?;
+        let n = d.len();
+        decode_usage(&b[..n]).ok_or(err::GENERAL)
     }
 
     /// Open a TCP connection; returns once it is established (or failed: `KErrCouldNotConnect`, `KErrNotReady`
@@ -110,6 +177,20 @@ impl<'a> TcpListener<'a> {
     }
 }
 
+impl<'a> TcpListener<'a> {
+    /// (1.2) [`TcpListener::accept`] with an IPv4 or IPv6 peer.
+    pub fn accept_from(&self) -> Result<(TcpStream<'a>, SocketAddr), i32> {
+        let mut peer = [0u8; ENDPOINT6_SIZE];
+        let mut d = TPtr8::new(&mut peer);
+        let mut a = TIpcArgs::new();
+        a.int(0, self.id).des8(1, &mut d);
+        let id = self.net.0.send_receive(op::ACCEPT, &a)?;
+        let stream = TcpStream { net: self.net, id };
+        let n = d.len();
+        Ok((stream, decode_any_endpoint(&peer[..n]).ok_or(err::GENERAL)?))
+    }
+}
+
 impl Drop for TcpListener<'_> {
     fn drop(&mut self) {
         self.net.close(self.id);
@@ -145,6 +226,36 @@ impl UdpSocket<'_> {
         a.int(0, self.id).des8(1, &mut d).des8(2, &mut f);
         let n = self.net.0.send_receive(op::RECV_FROM, &a)?;
         Ok((n as usize, decode_endpoint(&from).ok_or(err::GENERAL)?))
+    }
+}
+
+impl UdpSocket<'_> {
+    /// (1.2) [`UdpSocket::send_to`] an IPv4 or IPv6 address.
+    pub fn send_to_addr(&self, data: &[u8], to: SocketAddr) -> Result<usize, i32> {
+        if data.len() > MAX_IO {
+            return Err(err::OVERFLOW);
+        }
+        let addr = encode_endpoint6(to);
+        let (data, addr) = (TPtrC8::new(data), TPtrC8::new(&addr));
+        let mut a = TIpcArgs::new();
+        a.int(0, self.id).desc8(1, &data).desc8(2, &addr);
+        self.net.0.send_receive(op::SEND_TO, &a).map(|n| n as usize)
+    }
+
+    /// (1.2) [`UdpSocket::recv_from`] with an IPv4 or IPv6 sender.
+    pub fn recv_from_addr(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), i32> {
+        let max = buf.len().min(MAX_IO);
+        let mut from = [0u8; ENDPOINT6_SIZE];
+        let mut d = TPtr8::new(&mut buf[..max]);
+        let mut f = TPtr8::new(&mut from);
+        let mut a = TIpcArgs::new();
+        a.int(0, self.id).des8(1, &mut d).des8(2, &mut f);
+        let n = self.net.0.send_receive(op::RECV_FROM, &a)?;
+        let len = f.len();
+        Ok((
+            n as usize,
+            decode_any_endpoint(&from[..len]).ok_or(err::GENERAL)?,
+        ))
     }
 }
 

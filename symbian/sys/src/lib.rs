@@ -45,6 +45,26 @@ pub const TRY_SEND: i32 = 0x4e28;
 /// start the kernel's SLIMbus satellite controller once the ADSP powered the bus (OnePlus 6T, kernel
 /// `qcom_slim_ngd.cpp`, OP12c); asynchronous; KErrNotSupported on boards without one
 pub const SLIM_START: i32 = 0x4e2a; // 0x4e29 is the kernel's ENeoHalCpuBoost
+/// (C10) the cellular data link, IPA's AP_MODEM_TX/RX endpoints with QMAP added and stripped by the kernel
+/// (`qcom_ipa.cpp`); a1 = the op number, a2 as WlanLink 0x4e1f's same op (NEONET sees bare IPv4/IPv6 packets)
+pub const CELL_LINK: i32 = 0x4e2b;
+/// [`CELL_LINK`]'s ops, numbered as WlanLink's
+pub mod cell_link {
+    /// a2 = out TDes8: {endpoints ready, started, mux id}, a byte each
+    pub const STATE: usize = 1;
+    /// (MODEMD) a2 = the mux id (QMAP, from WDS bind mux data port) as a number
+    pub const START: usize = 2;
+    /// (MODEMD) stop the link; queued packets are dropped
+    pub const STOP: usize = 3;
+    /// (NEONET) a2 = out TDes8: one received IP packet; KErrNotReady when none waits
+    pub const READ: usize = 8;
+    /// (NEONET) a2 = TDes8: one IP packet to send (KErrNotReady unless started, KErrOverflow with the queue full)
+    pub const WRITE: usize = 9;
+    /// (NEONET) a2 = a TRequestStatus completed once a packet waits or the state changed (one at a time: KErrInUse)
+    pub const WAIT: usize = 10;
+    /// (NEONET) cancel that wait
+    pub const CANCEL: usize = 11;
+}
 /// PartRead's index of vendor_a (the IPA firmware, read-only through ext4ro)
 const VENDOR: u32 = 4;
 const SECTOR: u64 = 512;
