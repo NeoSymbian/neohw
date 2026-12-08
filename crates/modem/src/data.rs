@@ -97,6 +97,8 @@ pub struct Data {
     reads: Vec<(u16, u8)>,
     loading: Vec<wds::Profile>,
     apn_op: Option<(u16, ApnOp, u64)>,
+    /// A profile change's outcome, held until the list is read again (and since when): Settings lists right after it
+    apn_listing: Option<(i32, u64)>,
     apn_done: Option<i32>,
 }
 
@@ -113,7 +115,10 @@ impl Data {
             profiles_read: self.profiles_read,
             default_profile: self.default_profile,
             mode_done: self.mode_done.or(self.mode_txn.map(|_| 0)),
-            apn_done: self.apn_done.or(self.apn_op.map(|_| KERR_NOT_READY)),
+            apn_done: self
+                .apn_done
+                .or(self.apn_listing.map(|l| l.0))
+                .or(self.apn_op.map(|_| KERR_NOT_READY)),
             ..Self::default()
         }
     }
@@ -287,7 +292,7 @@ impl Cellular {
     }
 
     fn apn_ready(&self) -> Result<(), i32> {
-        if self.data.apn_op.is_some() {
+        if self.data.apn_op.is_some() || self.data.apn_listing.is_some() {
             return Err(KERR_IN_USE);
         }
         if !self.data.profiles_read {
@@ -377,6 +382,12 @@ impl Cellular {
         {
             self.data.apn_op = None;
             self.data.apn_done = Some(KERR_TIMED_OUT);
+        }
+        if let Some((r, since)) = self.data.apn_listing
+            && now.saturating_sub(since) >= ANSWER_MS
+        {
+            self.data.apn_listing = None; // the list never came: the change itself went through
+            self.data.apn_done = Some(r);
         }
         if !self.data_allowed() {
             if self.data.bearer != data::OFF {
@@ -746,9 +757,13 @@ impl Cellular {
                     }
                     _ => {}
                 }
-                self.data.apn_done = Some(r);
                 if ok {
                     self.profiles_refresh(p);
+                }
+                if self.data.list_txn.is_some() {
+                    self.data.apn_listing = Some((r, self.now));
+                } else {
+                    self.data.apn_done = Some(r);
                 }
             }
             _ => return false,
@@ -794,6 +809,9 @@ impl Cellular {
         loaded.sort_by_key(|pr| pr.id);
         self.data.profiles = loaded;
         self.data.profiles_read = true;
+        if let Some((r, _)) = self.data.apn_listing.take() {
+            self.data.apn_done = Some(r);
+        }
         let profile = self.data.profile;
         if profile != 0 && !self.data.profiles.iter().any(|pr| pr.id == profile) {
             p.log(format_args!(

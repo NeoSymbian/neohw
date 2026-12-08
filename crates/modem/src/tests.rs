@@ -1888,6 +1888,7 @@ mod bearer {
     }
 
     fn profiles(m: &mut Cellular, f: &mut Fake) {
+        let reads = count(f, WDS_V4, wds::GET_PROFILE_SETTINGS);
         let txn = sent(f, WDS_V4, wds::GET_DEFAULT_PROFILE).unwrap();
         answer(m, f, WDS_V4, ok(txn, wds::GET_DEFAULT_PROFILE).u8(0x01, 1));
         let txn = sent(f, WDS_V4, wds::GET_PROFILE_LIST).unwrap();
@@ -1898,11 +1899,12 @@ mod bearer {
             ok(txn, wds::GET_PROFILE_LIST).tlv(0x01, &[2, 0, 1, 0, 0, 2, 0]),
         );
         // one read at a time, in the list's order (16 at once would crowd the bearer's requests out)
-        assert_eq!(count(f, WDS_V4, wds::GET_PROFILE_SETTINGS), 1);
+        assert_eq!(count(f, WDS_V4, wds::GET_PROFILE_SETTINGS), reads + 1);
         for (id, name, pw) in [(1u8, &b"ucom"[..], &b""[..]), (2, b"Work", b"secret")] {
             let txn = f
                 .sent
                 .iter()
+                .rev()
                 .find_map(|s| {
                     let (h, pay) = qrtr::decode(s).unwrap();
                     let q = qmi::Msg::parse(pay).unwrap();
@@ -1947,6 +1949,28 @@ mod bearer {
     }
 
     #[test]
+    fn a_saved_apn_is_answered_even_if_the_list_never_comes() {
+        let (mut m, mut f) = up();
+        profiles(&mut m, &mut f);
+        let a = modem_ipc::Apn {
+            name: "Mine",
+            apn: "mine.example",
+            ..Default::default()
+        };
+        m.apn_save(&mut f, &a).unwrap();
+        let txn = sent(&f, WDS_V4, wds::CREATE_PROFILE).unwrap();
+        answer(
+            &mut m,
+            &mut f,
+            WDS_V4,
+            ok(txn, wds::CREATE_PROFILE).tlv(0x01, &[0, 3]),
+        );
+        assert_eq!(m.apn_save(&mut f, &a), Err(KERR_IN_USE), "still listing");
+        advance(&mut m, &mut f, 20_000);
+        assert_eq!(m.take_apn_done(), Some(3));
+    }
+
+    #[test]
     fn apns_listed_saved_selected_and_deleted() {
         let (mut m, mut f) = up();
         assert_eq!(m.apn_list(&mut [0; 16]), Err(KERR_NOT_READY));
@@ -1981,6 +2005,9 @@ mod bearer {
             WDS_V4,
             ok(txn, wds::CREATE_PROFILE).tlv(0x01, &[0, 3]),
         );
+        // answered once the list is read again: Settings lists right after the answer
+        assert_eq!(m.take_apn_done(), None);
+        profiles(&mut m, &mut f);
         assert_eq!(m.take_apn_done(), Some(3));
         assert!(f.logs.iter().all(|l| !l.contains("hunter2")));
         assert_eq!(
@@ -2001,6 +2028,8 @@ mod bearer {
         m.apn_delete(&mut f, 2).unwrap();
         let txn = sent(&f, WDS_V4, wds::DELETE_PROFILE).unwrap();
         answer(&mut m, &mut f, WDS_V4, ok(txn, wds::DELETE_PROFILE));
+        assert_eq!(m.take_apn_done(), None);
+        profiles(&mut m, &mut f);
         assert_eq!(m.take_apn_done(), Some(0));
         assert_eq!(m.status.data.unwrap().profile, 0);
         // and the list is read again
