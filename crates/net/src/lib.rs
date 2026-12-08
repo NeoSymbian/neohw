@@ -32,8 +32,9 @@ use smoltcp::wire::{
 pub use smoltcp::socket::dns::QueryHandle;
 
 /// Sockets (TCP, listening, UDP) open at once on one interface, over all clients. A web page opens dozens, and a
-/// closed TCP socket keeps its slot until its close completes (up to CLOSE_LINGER_MS): 24 ran out on GitHub (WB7f).
-pub const MAX_SOCKETS: usize = 64;
+/// closed TCP socket keeps its slot until its close completes (up to CLOSE_LINGER_MS): 24 ran out on GitHub, 64 on BBC
+/// News (Servo opens one HTTP/1.1 connection per parallel request to a host; WB7f). A TCP socket's buffers are 80 KB.
+pub const MAX_SOCKETS: usize = 128;
 /// Each TCP socket's receive and send buffer. The receive window caps a download at window / RTT: 8 KB gave ~57 KB/s
 /// over LTE's ~140 ms (C10e). 2 interfaces x 64 sockets x 80 KB fit NEONET's 16 MB heap (exes.txt). shortcut: one size for every
 /// socket, make it a CONNECT argument when a bulk transfer needs more.
