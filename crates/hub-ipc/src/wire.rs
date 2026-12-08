@@ -98,7 +98,7 @@ impl Snapshot {
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Reader(b);
         let flags = r.word()?;
-        if flags & !31 != 0 {
+        if flags & !63 != 0 {
             return None;
         }
         let phase = r.word()?;
@@ -112,7 +112,7 @@ impl Snapshot {
         let recovery_error = r.word()? as i32;
         let generation = r.word()?;
         r.done().then_some(Self {
-            state: state(flags & 15)?,
+            state: state(flags & !16)?,
             phase: phase as u8,
             adsp: adsp as u8,
             mss,
@@ -317,13 +317,15 @@ fn flags(s: State) -> u32 {
         | (u32::from(s.radio_enabled) << 1)
         | (u32::from(s.radio_failed) << 2)
         | (u32::from(s.ipa_up) << 3)
+        | (u32::from(s.ipa_ready) << 5) // bit 4 is the snapshot's no_hardware
 }
 fn state(flags: u32) -> Option<State> {
-    (flags & !15 == 0).then_some(State {
+    (flags & !47 == 0).then_some(State {
         radio_attached: flags & 1 != 0,
         radio_enabled: flags & 2 != 0,
         radio_failed: flags & 4 != 0,
         ipa_up: flags & 8 != 0,
+        ipa_ready: flags & 32 != 0,
     })
 }
 struct Reader<'a>(&'a [u8]);

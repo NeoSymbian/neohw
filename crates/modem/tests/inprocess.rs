@@ -417,3 +417,87 @@ fn ipa_responses_still_refresh_the_cellular_watchdog() {
     m.tick(&mut f, 92000);
     assert!(!m.watchdog());
 }
+
+/// A QMI data packet's (our port, their port, id, txn); None for control packets.
+fn qreq(pkt: &[u8]) -> Option<(u32, u32, u16, u16)> {
+    let (h, p) = qrtr::decode(pkt)?;
+    let m = qmi::Msg::parse(p).filter(|_| h.ty == qrtr::TYPE_DATA)?;
+    Some((h.src_port, h.dst_port, m.id, m.txn))
+}
+
+/// (C10) The data bearer waits for HWHUB's IPA handshake, then goes out through the router from MODEMD's widened
+/// client ports.
+#[test]
+fn data_starts_through_the_router_once_the_ipa_handshake_completes() {
+    use modem::{data, nas, wda, wds};
+    let (mut m, mut f) = (modem(), fake());
+    m.router.ipa_up = true;
+    m.start(&mut f);
+    m.handle(&mut f, &ns(nas::SERVICE, 51));
+    let ind = qmi::Builder::new(qmi::INDICATION, 1, nas::GET_SERVING_SYSTEM)
+        .tlv(1, &[1, 1, 1, 2, 1, 8])
+        .u8(0x10, 1)
+        .finish();
+    m.handle(&mut f, &from_modem(qrtr::TYPE_DATA, 51, 0x22, &ind));
+    m.handle(&mut f, &ns(wds::SERVICE, 60));
+    m.handle(&mut f, &ns(wda::SERVICE, 61));
+    // the profiles are read from the IPv4 client
+    assert!(
+        f.sent
+            .iter()
+            .any(|s| qreq(s).is_some_and(|r| (r.0, r.2) == (data::WDS_V4, wds::GET_PROFILE_LIST)))
+    );
+    m.set_data(true, false);
+    let format = |f: &Fake| {
+        f.sent
+            .iter()
+            .filter(|s| {
+                qreq(s).is_some_and(|r| (r.0, r.2) == (data::WDA_PORT, wda::SET_DATA_FORMAT))
+            })
+            .count()
+    };
+    m.tick(&mut f, 1000);
+    assert_eq!(format(&f), 0, "not before the handshake");
+    m.handle(&mut f, &ns(ipa::SERVICE, 30));
+    let txn = req(f.sent.last().unwrap()).3;
+    m.handle(
+        &mut f,
+        &from_modem(
+            qrtr::TYPE_DATA,
+            30,
+            0x24,
+            &ok(txn, ipa::INIT_DRIVER).finish(),
+        ),
+    );
+    for id in [ipa::DRIVER_INIT_COMPLETE, ipa::INDICATION_REGISTER] {
+        let q = qmi::Builder::new(qmi::REQUEST, 3, id).u8(1, 0).finish();
+        m.handle(&mut f, &from_modem(qrtr::TYPE_DATA, 41, IPA_PORT, &q));
+    }
+    assert!(m.router.state().ipa_ready);
+    m.tick(&mut f, 2000);
+    assert_eq!(format(&f), 1);
+    let (_, dst, _, txn) = req(f.sent.last().unwrap());
+    assert_eq!(dst, 61);
+    m.handle(
+        &mut f,
+        &from_modem(
+            qrtr::TYPE_DATA,
+            61,
+            data::WDA_PORT,
+            &ok(txn, wda::SET_DATA_FORMAT).finish(),
+        ),
+    );
+    let binds: Vec<u32> = f
+        .sent
+        .iter()
+        .filter_map(|s| qreq(s))
+        .filter(|r| r.2 == wds::BIND_MUX_DATA_PORT)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(binds, [data::WDS_V4, data::WDS_V6]);
+    assert_eq!(m.status.data.unwrap().bearer, modem_ipc::data::CONNECTING);
+    // a modem restart: the next generation waits for its own handshake
+    m.reset(&mut f, true);
+    assert!(!m.router.state().ipa_ready);
+    assert_eq!(m.link(), None);
+}

@@ -18,4 +18,6 @@ hub.workspace = true
 modem.workspace = true
 modem-ipc.workspace = true
 neoaudio.workspace = true
+# (C10) NeoNet's client: MODEMD tells NEONET about the cellular link (CELL_LINK)
+net = { workspace = true, features = ["client"] }
 sys.workspace = true

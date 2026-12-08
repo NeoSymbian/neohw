@@ -179,6 +179,27 @@ impl Modem {
         self.cellular
             .hangup(&mut RemoteBus(self.session.as_deref()))
     }
+    /// (C10) the data ops that reach the modem
+    pub fn set_mode(&mut self, _p: &mut Hal, mode: u8) -> Result<bool, i32> {
+        self.cellular
+            .set_mode(&mut RemoteBus(self.session.as_deref()), mode)
+    }
+    pub fn apn_save(&mut self, _p: &mut Hal, a: &modem_ipc::Apn) -> Result<(), i32> {
+        self.cellular
+            .apn_save(&mut RemoteBus(self.session.as_deref()), a)
+    }
+    pub fn apn_delete(&mut self, _p: &mut Hal, id: u8) -> Result<(), i32> {
+        self.cellular
+            .apn_delete(&mut RemoteBus(self.session.as_deref()), id)
+    }
+    pub fn apn_select(&mut self, _p: &mut Hal, id: u8) -> Result<(), i32> {
+        self.cellular
+            .apn_select(&mut RemoteBus(self.session.as_deref()), id)
+    }
+    pub fn data_link_failed(&mut self, _p: &mut Hal) {
+        self.cellular
+            .data_link_failed(&mut RemoteBus(self.session.as_deref()))
+    }
     pub fn dtmf(&mut self, _p: &mut Hal, key: Option<u8>) -> Result<(), i32> {
         self.cellular
             .dtmf(&mut RemoteBus(self.session.as_deref()), key)

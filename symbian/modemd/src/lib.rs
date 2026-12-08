@@ -3,12 +3,15 @@
 //! HWHUB owns QRTR and processor boot/recovery; AUDIOD owns APR and NeoAudio (S4): MODEMD tells it what the phone
 //! wants (the call's voice path, the ringtone, Dev tools' test) over NeoAudio's op::CONTROL.
 //! SYSSTART starts MODEMD, which starts HWHUB and AUDIOD while serving NeoModem.
+//! (C10) Mobile data: MODEMD brings the WDS bearer up and down (modem::data), starts the kernel's CellLink and tells
+//! NEONET (link.rs), and serves NeoModem 2.11's data ops.
 #![no_std]
 
 extern crate alloc;
 
 mod audio;
 mod client;
+mod link;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -63,10 +66,15 @@ struct Daemon {
     audio: audio::Link,
     /// a keypad tone ends here (ms): one tap = one 200 ms tone
     dtmf_stop: Option<u64>,
-    /// NOTIFY requests: session, message, (2.9) extended reply
-    subscribers: Vec<(u32, Message, bool)>,
+    /// NOTIFY requests: session, message, the reply's form ([`Daemon::form`])
+    subscribers: Vec<(u32, Message, i32)>,
     /// (D11) the one SET_PIN_PROTECTION / CHANGE_PIN waiting for the card: its session and message
     pin_msg: Option<(u32, Message)>,
+    /// (C10) the SET_MODE and the APN_SAVE / APN_DELETE waiting for the modem
+    mode_msg: Option<(u32, Message)>,
+    apn_msg: Option<(u32, Message)>,
+    /// (C10) the kernel's CellLink and NEONET
+    link: link::Link,
     /// (D11) the card epoch, modem generation and the card's tries of the last extended status each session was given
     seen: Vec<(u32, u32, u32, u8)>,
     next_session: u32,
@@ -146,24 +154,41 @@ impl Daemon {
                 msg.complete(r);
             }
         }
+        // (C10) the modem took (or refused) a mode or a profile change
+        if let Some(m) = &mut self.modem {
+            for (done, held) in [
+                (m.take_mode_done(), &mut self.mode_msg),
+                (m.take_apn_done(), &mut self.apn_msg),
+            ] {
+                if let Some(r) = done
+                    && let Some((_, msg)) = held.take()
+                {
+                    dprintln!("[modemd] data request {} -> {}", msg.function(), r);
+                    msg.complete(r);
+                }
+            }
+        }
         let mut next = self.status();
         if next == self.published {
             return;
         }
         next.revision = self.published.revision.wrapping_add(1);
         self.published = next;
-        for (session, msg, ext) in core::mem::take(&mut self.subscribers) {
-            let r = self.write_status(session, &msg, &next, ext);
+        for (session, msg, form) in core::mem::take(&mut self.subscribers) {
+            let r = self.write_status(session, &msg, &next, form);
             msg.complete(r);
         }
     }
 
-    /// STATUS/NOTIFY's reply: 533 bytes, or (2.9) with the protection, remembered as seen by that session.
-    fn write_status(&mut self, session: u32, msg: &Message, s: &Status, ext: bool) -> i32 {
-        if !ext {
-            return msg.write8(0, &s.to_bytes(), 0).map_or_else(|e| e, |_| 0);
-        }
-        match msg.write8(0, &s.to_ext_bytes(), 0) {
+    /// STATUS/NOTIFY's reply: 533 bytes, or (2.9) with the protection, remembered as seen by that session, or (2.11)
+    /// with the data bearer after it.
+    fn write_status(&mut self, session: u32, msg: &Message, s: &Status, form: i32) -> i32 {
+        let written = match form {
+            modem_ipc::pin::EXTENDED => msg.write8(0, &s.to_ext_bytes(), 0),
+            modem_ipc::data::STATUS => msg.write8(0, &s.to_full_bytes(), 0),
+            _ => return msg.write8(0, &s.to_bytes(), 0).map_or_else(|e| e, |_| 0),
+        };
+        match written {
             Ok(()) => {
                 self.seen.retain(|(id, ..)| *id != session);
                 self.seen
@@ -174,13 +199,16 @@ impl Daemon {
         }
     }
 
-    /// (2.9) NOTIFY/STATUS arg 2 asks for the extended reply; its buffer must hold it before anything is queued.
-    fn extended(msg: &Message) -> Result<bool, i32> {
-        if msg.int(2) != modem_ipc::pin::EXTENDED {
-            return Ok(false);
-        }
+    /// NOTIFY/STATUS arg 2: (2.9) the extended reply or (2.11) the full one; its buffer must hold it before anything
+    /// is queued. Any other value is the 533-byte reply (0).
+    fn form(msg: &Message) -> Result<i32, i32> {
+        let size = match msg.int(2) {
+            modem_ipc::pin::EXTENDED => Status::EXT_SIZE,
+            modem_ipc::data::STATUS => Status::FULL_SIZE,
+            _ => return Ok(0),
+        };
         match msg.des_max_len(0) {
-            Ok(n) if n >= Status::EXT_SIZE => Ok(true),
+            Ok(n) if n >= size => Ok(msg.int(2)),
             Ok(_) => Err(err::KERR_OVERFLOW),
             Err(e) => Err(e),
         }
@@ -532,11 +560,28 @@ impl Daemon {
         }
         self.connect_hub();
         self.run();
+        self.sync_link();
         // AUDIOD runs on every machine (NeoAudio's clock sink without an ADSP), so it is started and fed always
         self.audio.intent.adsp_up = self.hub.adsp == hub_ipc::adsp::UP;
         self.audio.sync();
         self.save_log();
         self.save_sms();
+    }
+
+    /// (C10) The kernel's CellLink and NEONET follow the bearer; a link the kernel won't start takes it down.
+    fn sync_link(&mut self) {
+        let Some(m) = &mut self.modem else { return };
+        if let Err(e) = self.link.sync(m.link(), time::millis()) {
+            dprintln!("[modemd] cell link refused ({})", e);
+            m.data_link_failed(&mut Hal);
+        }
+    }
+
+    /// (C10) A held data request: completed when the modem answers (`publish`); one at a time.
+    fn hold(held: &mut Option<(u32, Message)>, session: u32, msg: Message) {
+        if let Some((_, old)) = held.replace((session, msg)) {
+            old.complete(err::KERR_IN_USE); // Cellular refuses a second one first; never left pending
+        }
     }
 
     /// Dev tools' audio test (no call): 1 loudspeaker, 2 earpiece, the mic looped back to the amps; 0 stops it.
@@ -831,6 +876,18 @@ impl Service for Daemon {
             op::SET_PIN_PROTECTION | op::CHANGE_PIN => Some(&[NEOSET_SID][..]),
             _ => bulk,
         };
+        // (2.11) the data ops: the shell, and NEOSET for the profiles
+        if (op::SET_DATA..=op::APN_SELECT).contains(&msg.function())
+            && !modem_ipc::data::caller_allowed(msg.client_sid(), msg.function())
+        {
+            dprintln!(
+                "[modemd] {} refused to {:08x}",
+                msg.function(),
+                msg.client_sid()
+            );
+            msg.complete(err::KERR_PERMISSION_DENIED);
+            return;
+        }
         if let Some(allowed) = bulk
             && !allowed.contains(&msg.client_sid())
         {
@@ -847,19 +904,19 @@ impl Service for Daemon {
                 msg.complete(err::KERR_IN_USE);
                 return;
             }
-            let ext = match Self::extended(&msg) {
-                Ok(ext) => ext,
+            let form = match Self::form(&msg) {
+                Ok(form) => form,
                 Err(e) => {
                     msg.complete(e);
                     return;
                 }
             };
             if msg.int(1) as u32 == self.published.revision {
-                self.subscribers.push((*session, msg, ext));
+                self.subscribers.push((*session, msg, form));
                 return;
             }
             let published = self.published;
-            let r = self.write_status(*session, &msg, &published, ext);
+            let r = self.write_status(*session, &msg, &published, form);
             msg.complete(r);
             return;
         }
@@ -885,6 +942,14 @@ impl Service for Daemon {
                 | op::SMS_EDIT
                 | op::SMS_SETTINGS
                 | op::ALERT_POLICY
+                // (2.11) kept while the modem is away (the shell replays them at connect); the profiles answer from
+                // what was read, or KErrNotReady
+                | op::SET_DATA
+                | op::SET_MODE
+                | op::APN_LIST
+                | op::APN_SAVE
+                | op::APN_DELETE
+                | op::APN_SELECT
         ) && !matches!(self.phase, Phase::Running)
             && !(audio_op && (self.hub.adsp == hub_ipc::adsp::UP))
         {
@@ -910,10 +975,10 @@ impl Service for Daemon {
         }
 
         let r = match msg.function() {
-            op::STATUS => match Self::extended(&msg) {
-                Ok(ext) => {
+            op::STATUS => match Self::form(&msg) {
+                Ok(form) => {
                     let s = self.status();
-                    self.write_status(*session, &msg, &s, ext)
+                    self.write_status(*session, &msg, &s, form)
                 }
                 Err(e) => e,
             },
@@ -1269,6 +1334,98 @@ impl Service for Daemon {
                     None => err::KERR_ARGUMENT,
                 },
             },
+            // (2.11) mobile data
+            op::SET_DATA => match &mut self.modem {
+                None => NOT_READY,
+                Some(m) => {
+                    // in memory only (2.11): the shell replays it at every connect, and settings.bin stays a
+                    // record a 2.10 MODEMD (the other slot, same C:) still reads
+                    m.set_data(msg.int(0) != 0, msg.int(1) != 0);
+                    dprintln!(
+                        "[modemd] data {}, roaming {}",
+                        msg.int(0) != 0,
+                        msg.int(1) != 0
+                    );
+                    0
+                }
+            },
+            op::SET_MODE => {
+                let r = match (&mut self.modem, u8::try_from(msg.int(0))) {
+                    (None, _) => NOT_READY,
+                    (_, Err(_)) => err::KERR_ARGUMENT,
+                    (Some(m), Ok(mode)) => match m.set_mode(&mut Hal, mode) {
+                        Ok(true) => {
+                            Self::hold(&mut self.mode_msg, *session, msg);
+                            return;
+                        }
+                        Ok(false) => 0,
+                        Err(e) => e,
+                    },
+                };
+                dprintln!("[modemd] mode {} -> {}", msg.int(0), r);
+                r
+            }
+            op::APN_LIST => match (&self.modem, msg.des_max_len(0)) {
+                (Some(m), Ok(room)) => {
+                    let mut b = vec![0u8; room.min(modem_ipc::data::APN_LIST_ROOM)];
+                    match m.apn_list(&mut b) {
+                        Ok((count, n)) => msg
+                            .write8(0, &b[..n], 0)
+                            .map_or_else(|e| e, |_| count as i32),
+                        Err(e) => e,
+                    }
+                }
+                (None, _) => NOT_READY,
+                (_, Err(e)) => e,
+            },
+            op::APN_SAVE => {
+                let mut b = [0u8; modem_ipc::Apn::MAX_LEN];
+                let r = match msg.des_len(0) {
+                    Ok(n) if n <= b.len() => match msg.read8(0, &mut b[..n], 0) {
+                        Ok(n) => match (modem_ipc::Apn::read(&b[..n]), &mut self.modem) {
+                            (Some((a, k)), Some(m)) if k == n => {
+                                m.apn_save(&mut Hal, &a).err().unwrap_or(0)
+                            }
+                            (_, None) => NOT_READY,
+                            _ => err::KERR_ARGUMENT,
+                        },
+                        Err(e) => e,
+                    },
+                    Ok(_) => err::KERR_ARGUMENT,
+                    Err(e) => e,
+                };
+                hub_ipc::wipe(&mut b); // the password
+                dprintln!("[modemd] APN save -> {}", r);
+                if r == 0 {
+                    Self::hold(&mut self.apn_msg, *session, msg);
+                    return;
+                }
+                r
+            }
+            op::APN_DELETE => {
+                let r = match (&mut self.modem, u8::try_from(msg.int(0))) {
+                    (None, _) => NOT_READY,
+                    (_, Err(_)) => err::KERR_NOT_FOUND,
+                    (Some(m), Ok(id)) => m.apn_delete(&mut Hal, id).err().unwrap_or(0),
+                };
+                dprintln!("[modemd] APN delete {} -> {}", msg.int(0), r);
+                if r == 0 {
+                    Self::hold(&mut self.apn_msg, *session, msg);
+                    return;
+                }
+                r
+            }
+            op::APN_SELECT => match (&mut self.modem, u8::try_from(msg.int(0))) {
+                (None, _) => NOT_READY,
+                (_, Err(_)) => err::KERR_NOT_FOUND,
+                (Some(m), Ok(id)) => match m.apn_select(&mut Hal, id) {
+                    Ok(()) => {
+                        dprintln!("[modemd] APN {} selected", id);
+                        0
+                    }
+                    Err(e) => e,
+                },
+            },
             _ => err::KERR_NOT_SUPPORTED,
         };
         if r == 0 && msg.function() == op::SILENCE {
@@ -1309,6 +1466,12 @@ impl Service for Daemon {
             && let Some((_, msg)) = self.pin_msg.take()
         {
             msg.complete(err::KERR_CANCEL);
+        }
+        // (C10) the modem may still answer: Cellular keeps the request until then
+        for held in [&mut self.mode_msg, &mut self.apn_msg] {
+            if let Some((_, msg)) = held.take_if(|(id, _)| *id == session) {
+                msg.complete(err::KERR_CANCEL);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -1388,6 +1551,9 @@ fn main() -> i32 {
         dtmf_stop: None,
         subscribers: Vec::new(),
         pin_msg: None,
+        mode_msg: None,
+        apn_msg: None,
+        link: link::Link::default(),
         seen: Vec::new(),
         next_session: 0,
         published: Status::default(),

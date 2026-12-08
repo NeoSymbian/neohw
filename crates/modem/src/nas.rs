@@ -78,6 +78,24 @@ pub fn network_time(m: &Msg) -> Option<NetworkTime> {
 pub const VOICE_ONLY: [(u8, &[u8]); 3] =
     [(0x11, &[0x0c, 0x00]), (0x18, &[0, 0, 0, 0]), (0x17, &[0])];
 
+/// (C10, D13) `modem_ipc::data::MODE_*` as QmiNasRatModePreference bits: auto = what C1 read (CDMA 1x, EV-DO, GSM,
+/// UMTS, LTE), LTE + 3G, 3G (UMTS), 2G (GSM).
+pub fn mode_bits(mode: u8) -> [u8; 2] {
+    use modem_ipc::data;
+    match mode {
+        data::MODE_LTE_3G => [0x18, 0],
+        data::MODE_3G => [0x08, 0],
+        data::MODE_2G => [0x04, 0],
+        _ => [0x1f, 0],
+    }
+}
+
+/// Set System Selection Preference for data: the mode (0x11), service domain (0x18) CS + PS, until power cycle
+/// (0x17): MODEMD applies it again after every modem restart, the modem's NV never changes.
+pub fn mode_selection(bits: &[u8; 2]) -> [(u8, &[u8]); 3] {
+    [(0x11, bits), (0x18, &[2, 0, 0, 0]), (0x17, &[0])]
+}
+
 /// Get System Selection Preference: the mode preference bitmask (TLV 0x11; C1 read 0x1f = all five).
 pub fn mode_preference(m: &Msg) -> Option<u16> {
     let t = m.tlv(0x11)?;
@@ -297,6 +315,20 @@ mod tests {
         assert_eq!(bars(&msg(&b), rat::GSM), Some(0));
         let b = Builder::new(INDICATION, 8, SIGNAL_INFO_IND).finish();
         assert_eq!(bars(&msg(&b), rat::LTE), None);
+    }
+
+    #[test]
+    fn data_modes_as_rat_bits() {
+        use modem_ipc::data;
+        let b = mode_bits(data::MODE_LTE_3G);
+        let t = mode_selection(&b);
+        assert_eq!(
+            (t[0].1, t[1].1, t[2].1),
+            (&[0x18, 0][..], &[2, 0, 0, 0][..], &[0][..])
+        );
+        assert_eq!(mode_bits(data::MODE_AUTO), [0x1f, 0]);
+        assert_eq!(mode_bits(data::MODE_3G), [0x08, 0]);
+        assert_eq!(mode_bits(data::MODE_2G), [0x04, 0]);
     }
 
     // C5 on the phone: on 3G an LTE TLV with invalid values comes along; the WCDMA one counts

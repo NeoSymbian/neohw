@@ -261,6 +261,7 @@ dependencies = [
  "hub",
  "hub-ipc",
  "modem-ipc",
+ "net",
  "phone-rules",
  "qrtr",
  "sms",

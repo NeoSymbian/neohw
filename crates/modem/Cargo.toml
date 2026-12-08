@@ -12,6 +12,8 @@ hub-ipc = { path = "../hub-ipc" }
 modem-ipc = { path = "../modem-ipc" }
 phone-rules = { path = "../phone-rules" }
 sms = { path = "../sms" }
+# (C10) NeoNet 1.2's CellLink record, what MODEMD sends NEONET
+net = { path = "../net" }
 
 [dev-dependencies]
 hub = { path = "../hub" }
