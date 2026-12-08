@@ -12,9 +12,9 @@ publish = false
 client = ["dep:e32"]
 
 [dependencies]
-# shortcut: IPv4 only (no proto-ipv6), add it when an IPv6-only network matters
+# Wi-Fi is Ethernet (IPv4, DHCP), the cellular link bare IP packets (IPv4 and IPv6, addresses from MODEMD; C10)
 smoltcp = { version = "0.14", default-features = false, features = [
-    "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-dhcpv4",
+    "alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-dhcpv4",
     "socket-dns", "auto-icmp-echo-reply",
 ] }
 # smoltcp's heapless goes through portable-atomic (native ARMv8 atomics since US4; the critical-section backend, e32's

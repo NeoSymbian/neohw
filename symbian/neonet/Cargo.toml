@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "neonet"
-description = "NEONET.EXE: the IP stack over Wi-Fi (net::Stack on the kernel's WlanLink frames) and the NeoNet server"
+description = "NEONET.EXE: the IP stack over Wi-Fi and the cellular link (net::Stack on the kernel's WlanLink frames and CellLink packets) and the NeoNet server"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -14,4 +14,5 @@ test = false
 [dependencies]
 e32.workspace = true
 net.workspace = true
+sys.workspace = true
 smoltcp = { version = "0.14", default-features = false }
