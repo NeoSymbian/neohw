@@ -163,6 +163,16 @@ impl Saved {
         self.0.iter().find(|(s, _)| s == ssid).map(|(_, p)| *p)
     }
 
+    /// The key to join `ssid` with no typed password (NeoWifi 1.3 CONNECT): `Some(None)` for an open network,
+    /// `Some(Some(pmk))` for a saved secured one, `None` when a password is needed.
+    pub fn join_key(&self, ssid: &[u8], secured: bool) -> Option<Option<[u8; 32]>> {
+        if secured {
+            self.pmk(ssid).map(Some)
+        } else {
+            Some(None)
+        }
+    }
+
     /// Forget a network; `false` if it wasn't remembered.
     pub fn forget(&mut self, ssid: &[u8]) -> bool {
         let before = self.0.len();
@@ -283,5 +293,14 @@ mod tests {
         // RESET writes this: an empty but present wifi.dat, which loads as no networks (and so never migrates)
         assert!(Saved::default().encode().is_empty());
         assert_eq!(Saved::decode(&[]), Saved::default());
+    }
+
+    #[test]
+    fn join_key_without_a_password() {
+        let mut s = Saved::default();
+        s.remember(b"home", [7; 32]);
+        assert_eq!(s.join_key(b"home", true), Some(Some([7; 32])));
+        assert_eq!(s.join_key(b"cafe", false), Some(None));
+        assert_eq!(s.join_key(b"cafe", true), None);
     }
 }
