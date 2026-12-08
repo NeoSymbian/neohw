@@ -48,8 +48,8 @@ pub mod sid {
 /// PINs, so no other process may reach it (or any modem service) by binding it first.
 pub fn service_owner(service: u32) -> Option<u32> {
     match service {
-        // WDS, DMS, NAS, WMS, VOICE, UIM, WDA (C10's data bearer)
-        1 | 2 | 3 | 5 | 9 | 11 | 0x1a => Some(sid::MODEMD),
+        // WDS, DMS, NAS, WMS, VOICE, UIM, WDA and DPM (C10's data bearer)
+        1 | 2 | 3 | 5 | 9 | 11 | 0x1a | 0x2f => Some(sid::MODEMD),
         16 => Some(sid::GNSSD), // LOC
         69 => Some(sid::WIFID), // WLFW
         _ => None,

@@ -978,7 +978,7 @@ impl hub_ipc::Bus for Connection<'_> {
             };
         }
         // 0x24 IPA, 0x25 SSCTL and 0x29 SLIMbus are the hub's own clients; 0x26 is WIFID's WLFW client (S5), 0x28
-        // GNSSD's LOC (GN1), 0x2a-0x2c MODEMD's WDS (v4, v6) and WDA (C10); up to 0x2f for later clients
+        // GNSSD's LOC (GN1), 0x2a-0x2d MODEMD's WDS (v4, v6), WDA and DPM (C10); up to 0x2f for later clients
         if !(0x20..=0x2f).contains(&port) || matches!(port, 0x24 | 0x25 | SLIM_PORT) {
             return Err(KERR_ARGUMENT);
         }

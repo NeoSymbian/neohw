@@ -8,16 +8,17 @@
 //! one family is; [`Cellular::link`] then gives MODEMD what to tell the kernel (CellLink start) and NEONET
 //! (NeoNet CELL_LINK). Any drop tears the whole bearer down and tries again later, backing off.
 
-use crate::{Cellular, KERR_ARGUMENT, KERR_IN_USE, KERR_NOT_READY, nas, qmi, wda, wds};
+use crate::{Cellular, KERR_ARGUMENT, KERR_IN_USE, KERR_NOT_READY, dpm, nas, qmi, wda, wds};
 use alloc::vec::Vec;
 use hub_ipc::Bus;
 use modem_ipc::{Apn, DataStatus, data};
 use net::proto::CellLink;
 
-/// Our client ports (hub's 0x20-0x2f range): WDS for IPv4, WDS for IPv6, WDA.
+/// Our client ports (hub's 0x20-0x2f range): WDS for IPv4, WDS for IPv6, WDA, DPM.
 pub const WDS_V4: u32 = 0x2a;
 pub const WDS_V6: u32 = 0x2b;
 pub const WDA_PORT: u32 = 0x2c;
+pub const DPM_PORT: u32 = 0x2d;
 /// The first retry after a failure or a drop; each failure doubles it up to [`RETRY_MAX_MS`].
 const RETRY_MS: u64 = 5_000;
 const RETRY_MAX_MS: u64 = 120_000;
@@ -73,7 +74,8 @@ pub struct Data {
     pub mode: u8,
     /// (op APN_SELECT) the profile Start Network uses, 0 = the modem's default
     pub profile: u8,
-    /// WDA Set Data Format: (txn, answered) for this modem generation
+    /// DPM Open Port, then WDA Set Data Format: (txn, answered) for this modem generation
+    dpm: Option<(u16, bool)>,
     format: Option<(u16, bool)>,
     fam: [Family; 2],
     bearer: u8,
@@ -406,12 +408,25 @@ impl Cellular {
         match self.data.format {
             Some((_, true)) => (0..2).for_each(|i| self.family_next(p, i)),
             Some((_, false)) => {} // the answer starts the families
+            None => self.data_format(p),
+        }
+    }
+
+    /// DPM Open Port once per generation, where the modem has DPM; then WDA Set Data Format.
+    fn data_format(&mut self, p: &mut dyn Bus) {
+        match self.data.dpm {
+            Some((_, false)) => return, // its answer goes on
+            Some((_, true)) => {}
             None => {
-                let format =
-                    self.port_request(p, WDA_PORT, wda::SET_DATA_FORMAT, &wda::DATA_FORMAT, true);
-                self.data.format = format.map(|txn| (txn, false));
+                let txn = self.port_request(p, DPM_PORT, dpm::OPEN_PORT, &dpm::OPEN, false);
+                if txn.is_some() {
+                    self.data.dpm = txn.map(|t| (t, false));
+                    return;
+                }
             }
         }
+        let format = self.port_request(p, WDA_PORT, wda::SET_DATA_FORMAT, &wda::DATA_FORMAT, true);
+        self.data.format = format.map(|txn| (txn, false));
     }
 
     /// The family's next request: bind and set its family once per generation, then Start Network.
@@ -508,6 +523,9 @@ impl Cellular {
         if self.data.format.is_some_and(|f| !f.1) {
             self.data.format = None;
         }
+        if self.data.dpm.is_some_and(|d| !d.1) {
+            self.data.dpm = None;
+        }
         for i in 0..2 {
             if let Some(h) = self.data.fam[i].handle.take() {
                 self.port_request(p, port(i), wds::STOP_NETWORK, &refs(&wds::stop(h)), true);
@@ -537,6 +555,18 @@ impl Cellular {
                 ));
                 self.data.fam[i].handle = None; // the modem ended it
                 self.bearer_failed(p);
+            }
+            self.data_status();
+            return;
+        }
+        if port_ == DPM_PORT {
+            if m.id == dpm::OPEN_PORT && self.data.dpm.is_some_and(|d| d.0 == m.txn) {
+                // refused too (e.g. already open): WDA's answer decides
+                p.log(format_args!("dpm: open port {:?}", m.result()));
+                self.data.dpm = Some((m.txn, true));
+                if self.data.bearer == data::CONNECTING {
+                    self.data_format(p);
+                }
             }
             self.data_status();
             return;
@@ -630,6 +660,11 @@ impl Cellular {
     /// WDA (re)appeared: the data format goes again.
     pub(crate) fn wda_up(&mut self) {
         self.data.format = None;
+    }
+
+    /// DPM (re)appeared: the port opens again.
+    pub(crate) fn dpm_up(&mut self) {
+        self.data.dpm = None;
     }
 
     /// NAS is up: the user's mode, if it isn't the modem's own.

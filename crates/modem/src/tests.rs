@@ -1444,10 +1444,11 @@ fn no_selected_application_sends_nothing() {
 // (C10) the data bearer
 mod bearer {
     use super::*;
-    use crate::data::{WDA_PORT, WDS_V4, WDS_V6};
+    use crate::data::{DPM_PORT, WDA_PORT, WDS_V4, WDS_V6};
     use modem_ipc::data as d;
     const WDS_SRV: u32 = 60;
     const WDA_SRV: u32 = 61;
+    const DPM_SRV: u32 = 62;
 
     /// The txn of the last request `id` our `port` sent, if any.
     fn sent(f: &Fake, port: u32, id: u16) -> Option<u16> {
@@ -1470,7 +1471,11 @@ mod bearer {
         })
     }
     fn answer(m: &mut Cellular, f: &mut Fake, port: u32, b: qmi::Builder) {
-        let srv = if port == WDA_PORT { WDA_SRV } else { WDS_SRV };
+        let srv = match port {
+            WDA_PORT => WDA_SRV,
+            DPM_PORT => DPM_SRV,
+            _ => WDS_SRV,
+        };
         m.handle(f, &from_modem(qrtr::TYPE_DATA, srv, port, &b.finish()));
     }
     fn ok_to(m: &mut Cellular, f: &mut Fake, port: u32, id: u16) {
@@ -1546,6 +1551,36 @@ mod bearer {
     }
     fn bearer(m: &Cellular) -> u8 {
         m.status.data.unwrap().bearer
+    }
+
+    #[test]
+    fn opens_the_dpm_port_before_the_data_format() {
+        let (mut m, mut f) = ready();
+        m.handle(&mut f, &ns(crate::dpm::SERVICE, DPM_SRV));
+        advance(&mut m, &mut f, 1000);
+        assert_eq!(
+            tlv_of(&f, DPM_PORT, crate::dpm::OPEN_PORT, 0x11).unwrap(),
+            crate::dpm::HW_PORTS
+        );
+        assert_eq!(
+            count(&f, WDA_PORT, wda::SET_DATA_FORMAT),
+            0,
+            "waits for DPM"
+        );
+        // refused (already open, say): WDA still goes, and decides
+        let txn = sent(&f, DPM_PORT, crate::dpm::OPEN_PORT).unwrap();
+        answer(
+            &mut m,
+            &mut f,
+            DPM_PORT,
+            qmi::Builder::new(qmi::RESPONSE, txn, crate::dpm::OPEN_PORT).result(26),
+        );
+        assert_eq!(count(&f, WDA_PORT, wda::SET_DATA_FORMAT), 1);
+        ok_to(&mut m, &mut f, WDA_PORT, wda::SET_DATA_FORMAT);
+        family_up(&mut m, &mut f, WDS_V4, 0x11);
+        family_up(&mut m, &mut f, WDS_V6, 0x66);
+        assert_eq!(bearer(&m), d::UP);
+        assert_eq!(count(&f, DPM_PORT, crate::dpm::OPEN_PORT), 1);
     }
 
     #[test]

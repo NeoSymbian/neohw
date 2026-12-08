@@ -9,12 +9,15 @@ pub const SET_DATA_FORMAT: u16 = 0x20;
 /// QmiDataEndpointType EMBEDDED and the IPA data interface: Set Data Format's and WDS Bind Mux Data Port's endpoint.
 pub const ENDPOINT: [u8; 8] = [4, 0, 0, 0, 1, 0, 0, 0];
 
-/// Set Data Format: link layer (0x11) raw IP (2), uplink (0x12) and downlink (0x13) aggregation QMAP (5), the endpoint
-/// (0x17). The kernel adds and strips the QMAP header (`qcom_ipa.cpp`, CellLink).
-pub const DATA_FORMAT: [(u8, &[u8]); 4] = [
+/// Set Data Format: link layer (0x11) raw IP (2), uplink (0x12) and downlink (0x13) aggregation QMAP (5), downlink
+/// at most 32 datagrams (0x15) and 32768 bytes (0x16) per aggregate (ModemManager's defaults), the endpoint (0x17).
+/// The kernel adds and strips the QMAP header (`qcom_ipa.cpp`, CellLink).
+pub const DATA_FORMAT: [(u8, &[u8]); 6] = [
     (0x11, &[2, 0, 0, 0]),
     (0x12, &[5, 0, 0, 0]),
     (0x13, &[5, 0, 0, 0]),
+    (0x15, &[32, 0, 0, 0]),
+    (0x16, &[0, 0x80, 0, 0]),
     (0x17, &ENDPOINT),
 ];
 
@@ -36,6 +39,7 @@ mod tests {
             (m.u32(0x11), m.u32(0x12), m.u32(0x13)),
             (Some(2), Some(5), Some(5))
         );
+        assert_eq!((m.u32(0x15), m.u32(0x16)), (Some(32), Some(32768)));
         assert_eq!(m.tlv(0x17), Some(&[4, 0, 0, 0, 1, 0, 0, 0][..]));
     }
 }

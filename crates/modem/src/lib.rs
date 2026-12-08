@@ -12,6 +12,7 @@ pub use qrtr::qmi;
 pub use sms;
 pub mod calllog;
 pub mod data;
+pub mod dpm;
 pub mod messages;
 pub mod nas;
 pub mod uim;
@@ -27,9 +28,10 @@ const VOICE: u32 = voice::SERVICE;
 const WMS: u32 = wms::SERVICE;
 const WDS: u32 = wds::SERVICE;
 const WDA: u32 = wda::SERVICE;
+const DPM: u32 = dpm::SERVICE;
 pub(crate) const NAS_PORT: u32 = 0x22;
-/// Our QMI clients: (service, our port); (C10) two WDS clients, one per IP family
-const CLIENTS: [(u32, u32); 8] = [
+/// Our QMI clients: (service, our port); (C10) two WDS clients, one per IP family, WDA and DPM
+const CLIENTS: [(u32, u32); 9] = [
     (DMS, 0x20),
     (UIM, 0x21),
     (NAS, NAS_PORT),
@@ -38,6 +40,7 @@ const CLIENTS: [(u32, u32); 8] = [
     (WDS, data::WDS_V4),
     (WDS, data::WDS_V6),
     (WDA, data::WDA_PORT),
+    (DPM, data::DPM_PORT),
 ];
 /// A part with the modem this long without an answer has failed.
 const SMS_SEND_MS: u64 = 60_000;
@@ -370,6 +373,7 @@ impl Cellular {
             }
             WDS => self.wds_up(p),
             WDA => self.wda_up(),
+            DPM => self.dpm_up(),
             VOICE => {
                 self.request_must(p, VOICE, voice::INDICATION_REGISTER, &voice::INDICATIONS);
             }
@@ -1212,13 +1216,13 @@ impl Cellular {
                 };
                 c.pending.remove(k);
                 self.response_seen = true;
-                if matches!(service, WDS | WDA) {
+                if matches!(service, WDS | WDA | DPM) {
                     self.data_message(p, port, &m);
                 } else {
                     self.response(p, service, &m);
                 }
             }
-            qmi::INDICATION if matches!(service, WDS | WDA) => self.data_message(p, port, &m),
+            qmi::INDICATION if matches!(service, WDS | WDA | DPM) => self.data_message(p, port, &m),
             qmi::INDICATION => self.indication(p, service, &m),
             _ => {}
         }
