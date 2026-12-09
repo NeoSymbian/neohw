@@ -19,5 +19,6 @@ members = [
     "crates/wifi",
     "crates/wlfw",
     "crates/wpa",
+    "crates/hfi",
 ]
 resolver = "2"

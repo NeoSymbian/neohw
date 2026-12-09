@@ -12,6 +12,7 @@ e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "f808b4399cb91724821
 apr = { path = "../crates/apr" }
 hub-ipc = { path = "../crates/hub-ipc" }
 hub = { path = "../crates/hub" }
+hfi = { path = "../crates/hfi" }
 loc = { path = "../crates/loc" }
 modem = { path = "../crates/modem" }
 modem-ipc = { path = "../crates/modem-ipc" }
