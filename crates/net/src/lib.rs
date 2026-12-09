@@ -49,6 +49,15 @@ const UDP_BUF: usize = 4 * 1024;
 const UDP_PACKETS: usize = 8;
 /// The longest [`Stack::poll`] asks the caller to wait.
 const MAX_DELAY_MS: u64 = 1000;
+/// The lookup cache (WB9): names remembered at once, how long an address and a failure are kept. A page opens many
+/// connections to a few hosts and each asks for the name again (BBC News: 17 lookups failed). shortcut: smoltcp hides
+/// the records' TTLs, so one fixed time (Firefox's default); keep the TTL if we parse the answers ourselves.
+const DNS_CACHE: usize = 256;
+const DNS_OK_MS: u64 = 60_000;
+const DNS_FAIL_MS: u64 = 30_000;
+/// A query that failed sooner than this got an answer (NXDOMAIN, SERVFAIL, no address): it is asked once more, of the
+/// next server. Later failures are timeouts, which smoltcp already took through every server.
+const DNS_RETRY_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -79,8 +88,23 @@ pub enum Lookup {
 /// to try when the A query finds nothing.
 pub struct Query {
     handle: QueryHandle,
-    /// the name again, for the AAAA query after a failed A query
-    then_aaaa: Option<String>,
+    /// the AAAA query after a failed A query
+    then_aaaa: bool,
+    /// the name and family asked (for the AAAA query, the retry and the cache)
+    name: String,
+    want: u8,
+    kind: DnsQueryType,
+    /// when the running query started (ms) and whether it was asked again already
+    started: u64,
+    retried: bool,
+}
+
+/// A lookup's answer, kept for a while ([`DNS_CACHE`]).
+struct Cached {
+    name: String,
+    want: u8,
+    answer: Result<IpAddr, i32>,
+    until: u64,
 }
 
 /// One of NEONET's interfaces; a socket id says which ([`socket_id`]).
@@ -135,6 +159,11 @@ pub struct Stack {
     hw: HardwareAddress,
     seed: u64,
     mtu: usize,
+    /// The DNS servers in the order smoltcp asks them (a retry moves the first to the end).
+    dns_servers: Vec<IpAddress>,
+    dns_cache: Vec<Cached>,
+    /// The time of the last [`Stack::poll`] (ms).
+    now_ms: u64,
 }
 
 impl Stack {
@@ -164,6 +193,9 @@ impl Stack {
             hw,
             seed,
             mtu: dev.capabilities().max_transmission_unit,
+            dns_servers: Vec::new(),
+            dns_cache: Vec::new(),
+            now_ms,
         }
     }
 
@@ -247,6 +279,7 @@ impl Stack {
         if self.status.state == State::Down {
             return MAX_DELAY_MS;
         }
+        self.now_ms = now_ms;
         let now = Instant::from_millis(now_ms as i64);
         self.iface.poll(now, dev, &mut self.sockets);
         if let Some(dhcp) = self.dhcp {
@@ -303,8 +336,8 @@ impl Stack {
             };
             let _ = routes.add_default_ipv6_route(gw.into());
         }
-        // IPv4's DNS first: smoltcp asks one server. shortcut: no SLAAC (and so no IPv6) on Wi-Fi, add with smoltcp
-        // RA support.
+        // IPv4's DNS first, then the next server when one times out (dns-max-server-count-4: two of each family).
+        // shortcut: no SLAAC (and so no IPv6) on Wi-Fi, add with smoltcp RA support.
         let v4_dns = v4
             .into_iter()
             .flat_map(|v| v.dns)
@@ -313,13 +346,14 @@ impl Stack {
             .into_iter()
             .flat_map(|v| v.dns)
             .map(|d| IpAddress::from(Ipv6Addr::from(d)));
-        let servers: Vec<IpAddress> = v4_dns
+        self.dns_servers = v4_dns
             .chain(v6_dns)
             .filter(|a| !a.is_unspecified())
             .collect();
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
-            .update_servers(&servers);
+            .update_servers(&self.dns_servers);
+        self.dns_cache.clear(); // another network, other answers
         let v4 = v4.unwrap_or_default();
         self.status = Status {
             state: State::Up,
@@ -345,6 +379,8 @@ impl Stack {
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
             .update_servers(&[]);
+        self.dns_servers.clear();
+        self.dns_cache.clear();
         self.status = Status {
             state: if self.status.state == State::Down {
                 State::Down
@@ -385,12 +421,20 @@ impl Stack {
         if self.status.state != State::Up {
             return Err(err::NOT_READY);
         }
+        let now = self.now_ms;
+        self.dns_cache.retain(|c| c.until > now);
+        if let Some(c) = self
+            .dns_cache
+            .iter()
+            .find(|c| c.want == want && c.name.eq_ignore_ascii_case(name))
+        {
+            return c.answer.map(Lookup::Ip);
+        }
         let (a, aaaa) = match want {
             family::V4 => (true, false),
             family::V6 => (false, true),
             _ => (self.has(family::V4), self.has(family::V6)),
         };
-        let then_aaaa = (a && aaaa).then(|| String::from(name));
         let kind = if a {
             DnsQueryType::A
         } else {
@@ -398,7 +442,12 @@ impl Stack {
         };
         Ok(Lookup::Query(Query {
             handle: self.query(name, kind)?,
-            then_aaaa,
+            then_aaaa: a && aaaa,
+            name: String::from(name),
+            want,
+            kind,
+            started: now,
+            retried: false,
         }))
     }
 
@@ -412,8 +461,9 @@ impl Stack {
         }
     }
 
-    /// A query's result: `None` while it runs (an A query that found nothing may go on as an AAAA query). Polling a
-    /// finished query again panics (smoltcp frees its slot).
+    /// A query's result: `None` while it runs (a query that failed fast is asked once more, of the next server; an A
+    /// query that found nothing may go on as an AAAA query). Polling a finished query again panics (smoltcp frees its
+    /// slot).
     pub fn resolve_result(&mut self, q: &mut Query) -> Option<Result<IpAddr, i32>> {
         let r = match self
             .sockets
@@ -424,16 +474,50 @@ impl Stack {
             Err(dns::GetQueryResultError::Failed) => Err(err::NOT_FOUND),
             Ok(addrs) => addrs.first().map(|&a| a.into()).ok_or(err::NOT_FOUND),
         };
-        if r.is_err()
-            && let Some(name) = q.then_aaaa.take()
-        {
-            match self.query(&name, DnsQueryType::Aaaa) {
-                Ok(h) => q.handle = h,
-                Err(e) => return Some(Err(e)),
+        let fast = self.now_ms.saturating_sub(q.started) < DNS_RETRY_MS;
+        if r.is_err() {
+            let next = if !q.retried && fast {
+                q.retried = true;
+                self.next_dns_server();
+                Some(q.kind)
+            } else if q.then_aaaa {
+                q.then_aaaa = false;
+                Some(DnsQueryType::Aaaa)
+            } else {
+                None
+            };
+            if let Some(kind) = next {
+                match self.query(&q.name, kind) {
+                    Ok(h) => (q.handle, q.kind, q.started) = (h, kind, self.now_ms),
+                    Err(e) => return Some(Err(e)),
+                }
+                return None;
             }
-            return None;
+        }
+        // a failure is kept only when it was an answer: a timeout may pass (a weak signal)
+        if r.is_ok() || fast {
+            if self.dns_cache.len() >= DNS_CACHE {
+                self.dns_cache.remove(0); // the oldest
+            }
+            self.dns_cache.push(Cached {
+                name: core::mem::take(&mut q.name),
+                want: q.want,
+                answer: r,
+                until: self.now_ms + if r.is_ok() { DNS_OK_MS } else { DNS_FAIL_MS },
+            });
         }
         Some(r)
+    }
+
+    /// The next query goes to the next server first (a retry after a fast failure). shortcut: smoltcp starts every
+    /// query at its first server, so the order moves for the queries already running too.
+    fn next_dns_server(&mut self) {
+        if self.dns_servers.len() > 1 {
+            self.dns_servers.rotate_left(1);
+            self.sockets
+                .get_mut::<dns::Socket>(self.dns)
+                .update_servers(&self.dns_servers);
+        }
     }
 
     /// Give up on a query (its client went away).
@@ -1099,8 +1183,14 @@ mod tests {
         assert_eq!(&buf[..5], b"after");
     }
 
-    /// Answer the DNS query waiting on `srv` (a UDP socket on port 53): `None` gives NXDOMAIN; returns its type.
-    fn answer_dns(s: &mut Stack, srv: usize, answer: Option<[u8; 16]>) -> Option<u16> {
+    /// Answer the DNS query waiting on `srv` (a UDP socket on port 53): `None` gives NXDOMAIN, 4 bytes an A record,
+    /// 16 an AAAA one; returns its type.
+    fn answer_dns(s: &mut Stack, srv: usize, answer: Option<&[u8]>) -> Option<u16> {
+        answer_dns_from(s, srv, answer).map(|(t, _)| t)
+    }
+
+    /// [`answer_dns`], and the address the query came from: our own address of the server's family.
+    fn answer_dns_from(s: &mut Stack, srv: usize, answer: Option<&[u8]>) -> Option<(u16, IpAddr)> {
         let mut q = [0u8; 512];
         let (n, from) = s.recv_from(srv, &mut q)?.unwrap();
         let qtype = u16::from_be_bytes([q[n - 4], q[n - 3]]);
@@ -1109,13 +1199,14 @@ mod tests {
         match answer {
             None => r[3] = (r[3] & 0xf0) | 3, // NXDOMAIN
             Some(a) => {
-                r[7] = 1; // one answer: the name by pointer, AAAA, IN, TTL 60
-                r.extend_from_slice(&[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
-                r.extend_from_slice(&a);
+                r[7] = 1; // one answer: the name by pointer, A or AAAA, IN, TTL 60
+                let t = if a.len() == 4 { 1 } else { 28 };
+                r.extend_from_slice(&[0xc0, 12, 0, t, 0, 1, 0, 0, 0, 60, 0, a.len() as u8]);
+                r.extend_from_slice(a);
             }
         }
         assert_eq!(s.send_to(srv, from, &r), Ok(r.len()));
-        Some(qtype)
+        Some((qtype, from.ip()))
     }
 
     #[test]
@@ -1129,18 +1220,27 @@ mod tests {
         let mut now = 0;
         let first = until(&mut s, &mut dev, &mut now, |s| answer_dns(s, srv, None));
         assert_eq!(first, 1, "A first");
+        let retry = until(&mut s, &mut dev, &mut now, |s| {
+            assert!(s.resolve_result(&mut q).is_none(), "asks again");
+            answer_dns(s, srv, None)
+        });
+        assert_eq!(retry, 1, "A again, of the next server");
         let second = until(&mut s, &mut dev, &mut now, |s| {
             assert!(s.resolve_result(&mut q).is_none(), "goes on as AAAA");
-            answer_dns(s, srv, Some(CELL6))
+            answer_dns(s, srv, Some(&CELL6))
         });
         assert_eq!(second, 28);
         let got = until(&mut s, &mut dev, &mut now, |s| s.resolve_result(&mut q));
         assert_eq!(got, Ok(ip(CELL6)));
-        // IPv4 only: one A query, its failure is the answer
+        // IPv4 only: one A query (and its retry), its failure is the answer
         let Ok(Lookup::Query(mut q)) = s.resolve("v6only.example", family::V4) else {
             panic!("a query")
         };
         until(&mut s, &mut dev, &mut now, |s| answer_dns(s, srv, None));
+        until(&mut s, &mut dev, &mut now, |s| {
+            assert!(s.resolve_result(&mut q).is_none());
+            answer_dns(s, srv, None)
+        });
         let got = until(&mut s, &mut dev, &mut now, |s| s.resolve_result(&mut q));
         assert_eq!(got, Err(err::NOT_FOUND));
         // a v6-only link asks AAAA at once; literals need no query
@@ -1157,6 +1257,97 @@ mod tests {
         assert!(matches!(
             s.resolve("2001:db8::7", family::ANY),
             Ok(Lookup::Ip(IpAddr::V6(_)))
+        ));
+    }
+
+    #[test]
+    fn dns_asks_the_next_server_and_remembers() {
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut s = cell(&mut dev, false); // servers: CELL4's, then CELL6's
+        let srv = s.udp_open(53).unwrap();
+        let mut now = 0;
+        let Ok(Lookup::Query(mut q)) = s.resolve("a.example", family::V4) else {
+            panic!("a query")
+        };
+        let (_, from) = until(&mut s, &mut dev, &mut now, |s| {
+            answer_dns_from(s, srv, None)
+        });
+        assert_eq!(from, ip(CELL4), "the first server");
+        let (t, from) = until(&mut s, &mut dev, &mut now, |s| {
+            assert!(s.resolve_result(&mut q).is_none());
+            answer_dns_from(s, srv, Some(&[192, 0, 2, 7]))
+        });
+        assert_eq!(
+            (t, from),
+            (1, ip(CELL6)),
+            "the retry goes to the second server"
+        );
+        let got = until(&mut s, &mut dev, &mut now, |s| s.resolve_result(&mut q));
+        assert_eq!(got, Ok(ip([192, 0, 2, 7])));
+        // remembered (names are case-blind), per family asked
+        assert!(
+            matches!(s.resolve("A.Example", family::V4), Ok(Lookup::Ip(a)) if a == ip([192, 0, 2, 7]))
+        );
+        let Ok(Lookup::Query(q6)) = s.resolve("a.example", family::V6) else {
+            panic!("another family, another query")
+        };
+        s.resolve_cancel(q6);
+        // a name that isn't there, twice: remembered for 30 s
+        let Ok(Lookup::Query(mut q)) = s.resolve("gone.example", family::V4) else {
+            panic!("a query")
+        };
+        until(&mut s, &mut dev, &mut now, |s| answer_dns(s, srv, None));
+        until(&mut s, &mut dev, &mut now, |s| {
+            assert!(s.resolve_result(&mut q).is_none());
+            answer_dns(s, srv, None)
+        });
+        let got = until(&mut s, &mut dev, &mut now, |s| s.resolve_result(&mut q));
+        assert_eq!(got, Err(err::NOT_FOUND));
+        assert!(matches!(
+            s.resolve("gone.example", family::V4),
+            Err(err::NOT_FOUND)
+        ));
+        s.poll(now + DNS_FAIL_MS, &mut dev);
+        assert!(matches!(
+            s.resolve("gone.example", family::V4),
+            Ok(Lookup::Query(_))
+        ));
+        assert!(
+            matches!(s.resolve("a.example", family::V4), Ok(Lookup::Ip(_))),
+            "60 s"
+        );
+        s.poll(now + DNS_OK_MS, &mut dev);
+        assert!(matches!(
+            s.resolve("a.example", family::V4),
+            Ok(Lookup::Query(_))
+        ));
+    }
+
+    #[test]
+    fn a_dns_timeout_is_not_remembered() {
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut s = cell(&mut dev, false);
+        let _srv = s.udp_open(53).unwrap(); // takes the queries, never answers
+        let Ok(Lookup::Query(mut q)) = s.resolve("slow.example", family::V4) else {
+            panic!("a query")
+        };
+        let mut now = 0;
+        let got = loop {
+            s.poll(now, &mut dev);
+            if let Some(r) = s.resolve_result(&mut q) {
+                break r;
+            }
+            now += 100;
+            assert!(now < 60_000, "smoltcp gives up after 10 s a server");
+        };
+        assert_eq!(got, Err(err::NOT_FOUND));
+        assert!(
+            (20_000..25_000).contains(&now),
+            "both servers, no retry: {now}"
+        );
+        assert!(matches!(
+            s.resolve("slow.example", family::V4),
+            Ok(Lookup::Query(_))
         ));
     }
 }
