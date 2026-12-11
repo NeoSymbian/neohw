@@ -1,20 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
-//! VENUSD.EXE (docs hardware/venus.md VN1-VN2): brings Venus, the video codec, up and exits. It streams
+//! VENUSD.EXE (docs hardware/venus.md VN1-VN4): brings Venus, the video codec, up and exits. It streams
 //! vendor_a's `firmware/venus.mdt` + `venus.bNN` to the kernel (HAL 0x4e2c, `qcom_venus.cpp`), which powers Venus and
 //! has TrustZone authenticate and start it (PAS 9); then it turns vcodec0 on and off once and logs each state.
-//! Run from fshell (`venusd`); a second run stops Venus and loads it again. Nothing starts it at boot.
-//! It becomes the HFI driver in VN4.
+//! VN4: it gives the firmware its HFI queues (a 3 MB uncached buffer in Venus's SMMU window, the `hfi` crate),
+//! starts its control loop, sends SYS_INIT and asks for the image version, and logs the replies.
+//! Run from fshell (`venusd`); a second run stops Venus (which frees its buffers) and loads it again. Nothing starts
+//! it at boot. Venus stays up after it exits: the monitor's `venus` shows its state.
 #![no_std]
 extern crate alloc;
 
 use alloc::format;
 use alloc::vec;
+use e32::chunk::Chunk;
+use e32::request::wait_for_request;
+use e32::sys::TRequestStatus;
 use e32::{dprintln, time};
+use hfi::{Mem, Msg, Queue, cmd, id};
 use sys::mdt::{loadable, phdrs};
 use sys::{ADSP_STATE, Io, VENUS, Vendor, ext4_err, hal, hal_io};
 
 const CHUNK: usize = 0x1_0000;
 const KERR_IN_USE: i32 = -14;
+const KERR_TIMED_OUT: i32 = -33;
+
+// HAL 0x4e2c's VN4 ops (kernel qcom_venus.h)
+const OP_ALLOC: u32 = 6;
+const OP_WAIT: u32 = 9;
+const OP_CANCEL: u32 = 10;
+const OP_READ: u32 = 11;
+const OP_WRITE: u32 = 12;
+
+// Venus registers (Linux hfi_venus_io.h: CPU_CS at 0xd2000, CPU_IC at 0xdf000, the wrapper at 0xe0000)
+const VIDC_CTRL_INIT: u32 = 0xd2048;
+const SCIACMDARG0: u32 = 0xd204c; // the firmware's control status
+const SCIACMDARG1: u32 = 0xd2050; // queue table info
+const SCIACMDARG2: u32 = 0xd2054; // queue table address
+const SFR_ADDR: u32 = 0xd205c;
+const UC_REGION_ADDR: u32 = 0xd2064;
+const UC_REGION_SIZE: u32 = 0xd2068;
+const CPU_IC_SOFTINT: u32 = 0xdf018;
+const WRAPPER_INTR_MASK: u32 = 0xe0010;
+const INTR_MASK_A2HVCODEC: u32 = 1 << 3; // only the CPU's (A2H) and the watchdog's interrupts
+const INTR_A2H: i32 = 1 << 2;
+const INTR_WATCHDOG: i32 = 1 << 4;
 
 fn venus(op: u32, seg: usize, offset: u32, data: &[u8]) -> i32 {
     // SAFETY: VENUS reads data.len() bytes from the live slice during the synchronous call.
@@ -127,6 +155,242 @@ fn load() -> Result<u64, i32> {
     if r < 0 { Err(r) } else { Ok(bytes) }
 }
 
+fn reg_read(offset: u32) -> Result<u32, i32> {
+    // SAFETY: op 11 writes the value back into the Io it was given; no buffer.
+    let (r, io) = unsafe {
+        hal_io(
+            VENUS,
+            Io {
+                a: OP_READ,
+                b: offset,
+                ..Io::default()
+            },
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(io.len) }
+}
+
+fn reg_write(offset: u32, value: u32) -> Result<(), i32> {
+    // SAFETY: op 12 takes only numbers.
+    let (r, _) = unsafe {
+        hal_io(
+            VENUS,
+            Io {
+                a: OP_WRITE,
+                b: offset,
+                len: value,
+                buf: 0,
+            },
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// The HFI memory: an uncached chunk shared with Venus, read and written word by word.
+struct Shared {
+    base: *mut u32,
+}
+
+impl Mem for Shared {
+    fn rd(&self, word: usize) -> u32 {
+        // SAFETY: `word` is inside the chunk (the hfi crate's layout fits hfi::UC_REGION_SIZE, the size allocated).
+        unsafe { self.base.add(word).read_volatile() }
+    }
+    fn wr(&mut self, word: usize, value: u32) {
+        // SAFETY: as rd.
+        unsafe { self.base.add(word).write_volatile(value) }
+    }
+    fn barrier(&self) {
+        // SAFETY: a barrier only. Uncached memory and Venus's register writes: dsb, not dmb.
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
+    }
+}
+
+/// Wait up to `ms` for Venus's interrupt: the wrapper's status bits, or KErrTimedOut.
+fn wait_irq(ms: u64) -> i32 {
+    let status = TRequestStatus::pending();
+    let s = (&status as *const TRequestStatus).cast_mut().cast();
+    // SAFETY: the kernel keeps `s` until it completes it or op 10 cancels it, both before `status` goes away.
+    let mut io = Io {
+        a: OP_WAIT,
+        ..Io::default()
+    };
+    let r = unsafe { sys::hal(VENUS, (&mut io as *mut Io).cast(), s) };
+    if r < 0 {
+        return r;
+    }
+    let t0 = time::millis();
+    while status.is_pending() && time::millis() - t0 < ms {
+        time::sleep(1000);
+    }
+    if status.is_pending() {
+        // SAFETY: op 10 only completes our own request.
+        io.a = OP_CANCEL;
+        unsafe { sys::hal(VENUS, (&mut io as *mut Io).cast(), s) };
+        wait_for_request(&status);
+        return KERR_TIMED_OUT;
+    }
+    wait_for_request(&status)
+}
+
+fn send(m: &mut Shared, pkt: &[u32]) -> Result<(), i32> {
+    match hfi::write(m, Queue::Cmd, pkt) {
+        Ok(true) => reg_write(CPU_IC_SOFTINT, 1 << 15), // the H2A doorbell
+        Ok(false) => Ok(()),
+        Err(e) => {
+            dprintln!("[venusd] cmd queue: {:?}", e);
+            Err(-20)
+        }
+    }
+}
+
+fn log_text(what: &str, words: &[u32]) {
+    let mut b = [0u8; 120];
+    let t = hfi::text(words, &mut b);
+    dprintln!(
+        "[venusd] {}: {}",
+        what,
+        core::str::from_utf8(t).unwrap_or("(not text)").trim_end()
+    );
+}
+
+/// Drain the debug queue into the log.
+fn debug_log(m: &mut Shared, pkt: &mut [u32]) {
+    while let Ok(n) = hfi::read(m, Queue::Debug, pkt) {
+        if let Some(Msg::Debug { data, .. }) = hfi::parse(&pkt[..n]) {
+            log_text("fw", data);
+        }
+    }
+}
+
+/// The VN4 gate: the queues to the firmware, its control loop started, SYS_INIT done and its version string.
+fn hfi_boot() -> Result<(), i32> {
+    let (r, io) = unsafe {
+        // SAFETY: op 6 writes {handle, iova, size} back into the Io; no buffer.
+        hal_io(
+            VENUS,
+            Io {
+                a: OP_ALLOC, // uncached
+                len: hfi::UC_REGION_SIZE,
+                ..Io::default()
+            },
+        )
+    };
+    if r < 0 {
+        dprintln!("[venusd] queue memory: alloc failed ({})", r);
+        return Err(r);
+    }
+    let (chunk, iova) = (Chunk::from_handle(io.a as i32), io.b);
+    let mut m = Shared {
+        base: chunk.base().cast(),
+    };
+    hfi::init(&mut m, iova);
+    dprintln!(
+        "[venusd] queues at iova {:#010x} ({} KB), sfr at +{:#x}",
+        iova,
+        io.len >> 10,
+        hfi::SFR_OFFSET
+    );
+    // Linux venus_run + venus_boot_core (no register presets on sdm845 v2)
+    reg_write(UC_REGION_ADDR, iova)?;
+    reg_write(UC_REGION_SIZE, hfi::UC_REGION_SIZE)?;
+    reg_write(SCIACMDARG2, iova)?;
+    reg_write(SCIACMDARG1, 1)?;
+    reg_write(SFR_ADDR, iova + hfi::SFR_OFFSET)?;
+    reg_write(WRAPPER_INTR_MASK, INTR_MASK_A2HVCODEC)?;
+    reg_write(VIDC_CTRL_INIT, 1)?;
+    let t0 = time::millis();
+    let mut ctrl = 0;
+    for _ in 0..200 {
+        ctrl = reg_read(SCIACMDARG0)?;
+        if ctrl != 0 {
+            break;
+        }
+        time::sleep(1000);
+    }
+    dprintln!(
+        "[venusd] ctrl init: status {:#010x} after {} ms",
+        ctrl,
+        time::millis() - t0
+    );
+    if ctrl & 0xfe == 4 {
+        dprintln!("[venusd] the firmware refused UC_REGION");
+        return Err(-20);
+    }
+    if ctrl == 0 {
+        return Err(KERR_TIMED_OUT);
+    }
+
+    // Linux venus_core_init: SYS_INIT, the image version, the debug log level
+    send(&mut m, &cmd::sys_init())?;
+    send(&mut m, &cmd::sys_get_property(id::PROP_SYS_IMAGE_VERSION))?;
+    send(
+        &mut m,
+        &cmd::sys_debug_config(id::DEBUG_MSG_ERROR | id::DEBUG_MSG_FATAL),
+    )?;
+    let mut pkt = vec![0u32; hfi::MAX_PACKET_WORDS];
+    let (mut init, mut version, mut irqs, mut a2h) = (false, false, 0, 0);
+    let t0 = time::millis();
+    while !(init && version) && time::millis() - t0 < 3000 {
+        let bits = wait_irq(500);
+        if bits > 0 {
+            irqs += 1;
+            a2h += (bits & INTR_A2H != 0) as u32;
+        }
+        if bits > 0 && bits & INTR_WATCHDOG != 0 {
+            dprintln!("[venusd] watchdog interrupt ({:#x})", bits);
+        }
+        debug_log(&mut m, &mut pkt);
+        while let Ok(n) = hfi::read(&mut m, Queue::Msg, &mut pkt) {
+            match hfi::parse(&pkt[..n]) {
+                Some(Msg::SysInit {
+                    error, properties, ..
+                }) => {
+                    init = true;
+                    dprintln!(
+                        "[venusd] SYS_INIT done: error {:#x}, {} properties, {} ms",
+                        error,
+                        properties,
+                        time::millis() - t0
+                    );
+                }
+                Some(Msg::PropertyInfo {
+                    property: id::PROP_SYS_IMAGE_VERSION,
+                    data,
+                }) => {
+                    version = true;
+                    log_text("firmware", data);
+                }
+                Some(Msg::Event {
+                    event,
+                    data1,
+                    data2,
+                    ..
+                }) => dprintln!("[venusd] event {:#x} ({:#x} {:#x})", event, data1, data2),
+                _ => dprintln!("[venusd] message {:#x} ({} words)", pkt[1], n),
+            }
+        }
+    }
+    let ctrl = reg_read(SCIACMDARG0).unwrap_or(0);
+    dprintln!(
+        "[venusd] hfi: init {} version {}; {} interrupts (a2h {}), ctrl status {:#010x}",
+        init,
+        version,
+        irqs,
+        a2h,
+        ctrl
+    );
+    let mut b = [0u8; 120];
+    let sfr = hfi::sfr(&m, &mut b);
+    if !sfr.is_empty() {
+        dprintln!(
+            "[venusd] sfr: {}",
+            core::str::from_utf8(sfr).unwrap_or("(not text)")
+        );
+    }
+    if init { Ok(()) } else { Err(KERR_TIMED_OUT) }
+}
+
 fn main() -> i32 {
     log_state("start");
     if state().a != 0 {
@@ -151,7 +415,13 @@ fn main() -> i32 {
     dprintln!("[venusd] vcodec0 on -> {}", venus(5, 0, 1, &[]));
     log_state("vcodec0 on");
     dprintln!("[venusd] vcodec0 off -> {}", venus(5, 0, 0, &[]));
-    0
+    match hfi_boot() {
+        Ok(()) => 0,
+        Err(e) => {
+            log_state("hfi failed");
+            e
+        }
+    }
 }
 
 e32::main!(main);

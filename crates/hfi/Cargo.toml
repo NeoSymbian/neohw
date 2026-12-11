@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "hfi"
+description = "Venus HFI 4xx host side: the shared queue memory, its rings and packets (docs hardware/venus.md VN4)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
