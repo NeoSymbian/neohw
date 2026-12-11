@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# The Symbian side: the neohw EXEs (HWHUB.EXE, MODEMD.EXE, AUDIOD.EXE, GNSSD.EXE, WIFID.EXE, NEONET.EXE, VENUSD.EXE), each a staticlib for build/emitter/build_rust_exe.py
+# The Symbian side: the neohw EXEs (HWHUB.EXE, MODEMD.EXE, AUDIOD.EXE, GNSSD.EXE, WIFID.EXE, NEONET.EXE, VENUSD.EXE, KEYSTORE.EXE), each a staticlib for build/emitter/build_rust_exe.py
 # (exes.txt). Its own workspace:
 # built only for targets/armv8a-neosymbian-eabi.json with the pinned nightly (`cargo arm`), like neoui/symbian.
 [workspace]
-members = ["audiod", "gnssd", "hwhub", "modemd", "neonet", "sys", "venusd", "wifid"]
+members = ["audiod", "gnssd", "hwhub", "keystore", "modemd", "neonet", "sys", "venusd", "wifid"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -13,6 +13,7 @@ apr = { path = "../crates/apr" }
 hub-ipc = { path = "../crates/hub-ipc" }
 hub = { path = "../crates/hub" }
 hfi = { path = "../crates/hfi" }
+keystore-ipc = { path = "../crates/keystore-ipc" }
 loc = { path = "../crates/loc" }
 modem = { path = "../crates/modem" }
 modem-ipc = { path = "../crates/modem-ipc" }

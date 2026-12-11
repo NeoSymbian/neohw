@@ -20,5 +20,6 @@ members = [
     "crates/wlfw",
     "crates/wpa",
     "crates/hfi",
+    "crates/keystore-ipc",
 ]
 resolver = "2"
