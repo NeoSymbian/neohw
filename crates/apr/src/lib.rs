@@ -48,14 +48,16 @@ pub const RING_REGION: u32 = 0x40000;
 /// Media (NeoAudio, docs/hardware/audio.md): [`MEDIA_SLOTS`] periods of [`MEDIA_PERIOD`] bytes, after the ringtone's bytes in
 /// the same region, each published to the ADSP on its own (the kernel's per-range AudioMem tickets).
 pub const MEDIA_OFFSET: u32 = 0x30000;
-/// 20 ms of 48 kHz mono S16
+/// 20 ms of 48 kHz mono S16 (stereo on headphones: twice this, [`Audio::media_period`])
 pub const MEDIA_PERIOD: usize = 1920;
+/// A media slot's room in the region: one stereo period (mono periods use its first half)
+pub const MEDIA_STRIDE: usize = 2 * MEDIA_PERIOD;
 pub const MEDIA_SLOTS: usize = 8;
 /// Leaving media waits this long for the periods in flight to come back before closing the stream anyway.
 const MEDIA_DRAIN_MS: u64 = 1000;
 /// Recording (A5): [`MEDIA_SLOTS`] read buffers of [`MEDIA_PERIOD`] bytes after the media periods; a second ASM
 /// session (port 0x0201) reads the mic's TX path (ADM from PRIMARY_TDM_TX), 48 kHz mono S16.
-pub const REC_OFFSET: u32 = 0x34000;
+pub const REC_OFFSET: u32 = 0x38000;
 const REC_PORT: u16 = 0x0201;
 // Wire facts: Linux sound/soc/qcom/qdsp6/q6asm.c (open read v3, the PCM encoder config block, read v2, read done v2)
 const ASM_OPEN_READ: u32 = 0x10db4;
@@ -761,7 +763,18 @@ impl Audio {
 
     /// Where a period slot is in the region.
     pub fn media_offset(slot: usize) -> u32 {
-        MEDIA_OFFSET + (slot * MEDIA_PERIOD) as u32
+        MEDIA_OFFSET + (slot * MEDIA_STRIDE) as u32
+    }
+
+    /// The running media stream's channels: stereo on the jack (its COPP is FL FR), else mono (the loudspeaker
+    /// amps and the earpiece play one slot; the ringtone).
+    pub fn media_channels(&self) -> usize {
+        if self.jack_is() { 2 } else { 1 }
+    }
+
+    /// One media period's bytes: 20 ms of [`Self::media_channels`].
+    pub fn media_period(&self) -> usize {
+        MEDIA_PERIOD * self.media_channels()
     }
 
     pub fn media_in_flight(&self) -> usize {
@@ -776,7 +789,7 @@ impl Audio {
             self.pcm_phys + Self::media_offset(slot),
             ASM_SID,
             self.map_handle,
-            MEDIA_PERIOD as u32,
+            self.media_period() as u32,
             ticket,
             0,
             0,
@@ -1093,19 +1106,25 @@ impl Audio {
                 packet(SVC_ASM, RING_PORT, RING_PORT, 1, ASM_OPEN, &v)
             }
             AsmFormat => {
+                // PCM v2: mono FC, or FL FR on the jack (WB7e: the stereo COPP plays both channels as they are)
+                let (ch, map): (u16, [u8; 8]) = if self.media_channels() == 2 {
+                    (2, [1, 2, 0, 0, 0, 0, 0, 0])
+                } else {
+                    (1, [3, 0, 0, 0, 0, 0, 0, 0])
+                };
                 let mut v = Vec::new();
                 v.extend_from_slice(&20u32.to_le_bytes());
-                v.extend_from_slice(&1u16.to_le_bytes());
+                v.extend_from_slice(&ch.to_le_bytes());
                 v.extend_from_slice(&16u16.to_le_bytes());
                 v.extend_from_slice(&48_000u32.to_le_bytes());
                 v.extend_from_slice(&1u16.to_le_bytes());
                 v.extend_from_slice(&0u16.to_le_bytes());
-                v.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
+                v.extend_from_slice(&map);
                 packet(SVC_ASM, RING_PORT, RING_PORT, 1, ASM_FMT, &v)
             }
             AdmOpen => {
                 let out = self.out();
-                // the jack's port is stereo: the COPP takes FL and FR (the ADSP spreads the mono stream)
+                // the jack's port is stereo: the COPP takes FL and FR (the stream is stereo there too, AsmFormat)
                 let (ch, map): (u16, [u8; 8]) = if out == HPH {
                     (2, [1, 2, 0, 0, 0, 0, 0, 0])
                 } else {
@@ -2040,7 +2059,7 @@ mod tests {
         let w = &writes[2];
         assert_eq!(
             u32::from_le_bytes(w[20..24].try_into().unwrap()),
-            0x9000_0000 + MEDIA_OFFSET + 2 * MEDIA_PERIOD as u32
+            0x9000_0000 + MEDIA_OFFSET + 2 * MEDIA_STRIDE as u32
         );
         assert_eq!(
             u32::from_le_bytes(w[32..36].try_into().unwrap()),
@@ -2119,7 +2138,7 @@ mod tests {
     #[test]
     fn media_slots_fit_after_the_ringtone() {
         assert!(MEDIA_OFFSET as usize >= RING_BYTES);
-        assert!(MEDIA_OFFSET as usize + MEDIA_SLOTS * MEDIA_PERIOD <= RING_REGION as usize);
+        assert!(MEDIA_OFFSET as usize + MEDIA_SLOTS * MEDIA_STRIDE <= RING_REGION as usize);
     }
 
     /// Start a mode with the scripted ADSP and return the ops sent.
@@ -2219,7 +2238,7 @@ mod tests {
 
     #[test]
     fn read_buffers_fit_after_the_media_periods() {
-        assert!(REC_OFFSET as usize >= MEDIA_OFFSET as usize + MEDIA_SLOTS * MEDIA_PERIOD);
+        assert!(REC_OFFSET as usize >= MEDIA_OFFSET as usize + MEDIA_SLOTS * MEDIA_STRIDE);
         assert!(REC_OFFSET as usize + MEDIA_SLOTS * MEDIA_PERIOD <= RING_REGION as usize);
     }
 
@@ -2296,6 +2315,11 @@ mod tests {
             2,
             "stereo COPP"
         );
+        // ... fed a stereo stream (FL FR), 20 ms periods of 3840 bytes
+        let fmt = sent.iter().find(|p| opcode(p) == ASM_FMT).unwrap();
+        assert_eq!(u16::from_le_bytes(fmt[24..26].try_into().unwrap()), 2);
+        assert_eq!(fmt[36..38], [1, 2]);
+        assert_eq!(a.media_period(), 2 * MEDIA_PERIOD);
         // the I2S config's payload: 36 bytes after the param header
         assert_eq!(afe_i2s_config(HPH).len(), HDR + 4 + 24 + 36);
         // unplugged: media stops on the jack (port, bit clock, MCLK off) and starts again on the amps

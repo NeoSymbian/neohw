@@ -13,6 +13,7 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -292,7 +293,8 @@ impl phy::Device for Cell {
 /// A request that waits for the network. Socket ids are the client's ([`socket_id`]: they carry their interface).
 enum Wait {
     /// the lookup on that interface; `true`: a 1.2 client (an ADDR answer)
-    Resolve(Iface, Query, bool),
+    /// The interface, the query, a 1.2 client, the name (for the failure log).
+    Resolve(Iface, Query, bool, String),
     Connect(usize),
     Send(usize, Vec<u8>),
     Recv(usize),
@@ -529,7 +531,7 @@ impl Daemon {
     /// KErrGeneral).
     fn try_finish(&mut self, mut p: Pending, now: u64) -> Option<Pending> {
         let (iface, local) = match &p.wait {
-            Wait::Resolve(iface, _, _) => (*iface, 0),
+            Wait::Resolve(iface, ..) => (*iface, 0),
             Wait::Connect(id)
             | Wait::Send(id, _)
             | Wait::Recv(id)
@@ -543,17 +545,25 @@ impl Daemon {
         };
         // a stack that is not up is not polled, so its lookup would wait forever
         if stack.status().state != State::Up
-            && let Wait::Resolve(_, q, _) = p.wait
+            && let Wait::Resolve(_, q, ..) = p.wait
         {
             stack.resolve_cancel(q);
             p.msg.complete(err::NOT_READY);
             return None;
         }
         match &mut p.wait {
-            Wait::Resolve(_, q, v12) => match stack.resolve_result(q) {
+            Wait::Resolve(_, q, v12, name) => match stack.resolve_result(q) {
                 None => return Some(p), // still resolving
                 Some(Ok(ip)) => reply_addr(p.msg, ip, *v12),
-                Some(Err(e)) => p.msg.complete(e),
+                Some(Err(e)) => {
+                    // at most 200 bytes of the name: debug output over 256 bytes faults the kernel
+                    dprintln!(
+                        "[neonet] lookup {} failed ({})",
+                        name.get(..name.len().min(200)).unwrap_or("?"),
+                        e
+                    );
+                    p.msg.complete(e)
+                }
             },
             &mut Wait::Connect(id) => match stack.connected(local) {
                 None => return Some(p), // still connecting
@@ -749,7 +759,9 @@ impl Service for Daemon {
                 };
                 match stack.resolve(name, want) {
                     Ok(Lookup::Ip(ip)) => reply_addr(msg, ip, v12),
-                    Ok(Lookup::Query(q)) => self.wait(session, Wait::Resolve(iface, q, v12), msg),
+                    Ok(Lookup::Query(q)) => {
+                        self.wait(session, Wait::Resolve(iface, q, v12, name.into()), msg)
+                    }
                     Err(e) => msg.complete(e),
                 }
             }
@@ -848,7 +860,7 @@ impl Service for Daemon {
                 continue;
             }
             let Pending { wait, msg, .. } = p;
-            if let Wait::Resolve(iface, q, _) = wait
+            if let Wait::Resolve(iface, q, ..) = wait
                 && let Some(s) = pick(&mut self.stack, &mut self.cell, iface)
             {
                 s.resolve_cancel(q);

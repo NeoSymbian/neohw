@@ -14,12 +14,17 @@
 //! - [`op::ROUTE`] arg 0 = [`route`]: where media plays when there is no call (all streams); [`op::MASTER`] arg 0 =
 //!   0..=10, the media's amp volume (all streams); [`op::MIC`] arg 0 = which microphone records (0 main, 1 second).
 //!
-//! Everything is mixed to [`RATE`] mono, the ADSP's stream format: a linear resampler per stream, volume, and a
+//! Everything is mixed to [`RATE`] mono (stereo on headphones, 1.2), the ADSP's stream format: a linear resampler per stream, volume, and a
 //! saturating sum. Recording is the reverse: the 48 kHz mono mic resampled to each stream's rate and channels.
 //! During a call (or a ringtone) the media keeps being consumed in real time and is not heard.
 //!
 //! 1.1 (Settings D6, SE2c-1): [`op::CONTROL`]'s ring tone may be the user's own sound ([`tones::FIRST_YOURS`]..=
 //! [`tones::LAST`], [`tones::file`]); [`wav`] converts a WAV into one.
+//!
+//! 1.2 (browser WB7e, docs apps/files/video-sync.md FA12b step 4): [`mix`] can make stereo (AUDIOD plays stereo on
+//! headphones, mono on the loudspeaker); [`Info`] grows to [`Info::SIZE`] with [`Info::dsp_frames`] and [`Info::at`],
+//! the frame count paired with the time it was taken. The server writes as much as the client's descriptor holds, so
+//! a 1.0 client's [`Info::SIZE_1_0`] bytes are unchanged.
 #![no_std]
 extern crate alloc;
 
@@ -30,8 +35,8 @@ use alloc::vec::Vec;
 
 pub const NAME: &str = "NeoAudio";
 /// major, minor, build
-pub const VERSION: (i8, i8, i16) = (1, 1, 0);
-/// The device's rate: every stream is mixed to 48 kHz mono S16.
+pub const VERSION: (i8, i8, i16) = (1, 2, 0);
+/// The device's rate: every stream is mixed to 48 kHz S16 (mono, or stereo for headphones).
 pub const RATE: u32 = 48_000;
 /// How much audio a stream's queue holds before WRITE waits.
 pub const QUEUE_MS: u32 = 250;
@@ -438,10 +443,18 @@ pub struct Info {
     pub frames: u64,
     pub underruns: u32,
     pub overruns: u32,
+    /// (1.2) how many of `frames` were still queued in the ADSP (not heard yet) when the count was taken; 0 on the
+    /// clock sink
+    pub dsp_frames: u32,
+    /// (1.2) `User::FastCounter` when `frames` last moved: the played position at that time is
+    /// `frames - dsp_frames`
+    pub at: u32,
 }
 
 impl Info {
-    pub const SIZE: usize = 24;
+    pub const SIZE: usize = 32;
+    /// The 1.0 record: a 1.0 server writes only this much, a 1.0 client reads only this much.
+    pub const SIZE_1_0: usize = 24;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -451,12 +464,21 @@ impl Info {
         b[8..16].copy_from_slice(&self.frames.to_le_bytes());
         b[16..20].copy_from_slice(&self.underruns.to_le_bytes());
         b[20..24].copy_from_slice(&self.overruns.to_le_bytes());
+        b[24..28].copy_from_slice(&self.dsp_frames.to_le_bytes());
+        b[28..32].copy_from_slice(&self.at.to_le_bytes());
         b
     }
 
+    /// A 1.2 record, or a 1.0 server's [`Self::SIZE_1_0`] bytes (`dsp_frames` and `at` 0).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let b: &[u8; Self::SIZE] = b.get(..Self::SIZE)?.try_into().ok()?;
-        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let b = b.get(..Self::SIZE).unwrap_or(b);
+        if b.len() != Self::SIZE && b.len() != Self::SIZE_1_0 {
+            return None;
+        }
+        let u32_at = |i: usize| {
+            b.get(i..i + 4)
+                .map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()))
+        };
         Some(Info {
             state: b[0],
             sink: b[1],
@@ -464,20 +486,22 @@ impl Info {
             frames: u64::from_le_bytes(b[8..16].try_into().unwrap()),
             underruns: u32_at(16),
             overruns: u32_at(20),
+            dsp_frames: u32_at(24),
+            at: u32_at(28),
         })
     }
 }
 
 const ONE: u32 = 1 << 16;
 
-/// Linear interpolation from one rate to another, one output sample per call. The output trails the input by one
-/// sample.
+/// Linear interpolation from one rate to another, one output frame (two lanes: left and right, or the same mono
+/// sample twice) per call. The output trails the input by one frame.
 #[derive(Clone, Debug)]
 pub(crate) struct Resampler {
     step: u32,
     phase: u32,
-    prev: i32,
-    cur: i32,
+    prev: [i32; 2],
+    cur: [i32; 2],
 }
 
 impl Resampler {
@@ -485,21 +509,24 @@ impl Resampler {
         Resampler {
             step: ((u64::from(from) << 16) / u64::from(to)) as u32,
             phase: ONE,
-            prev: 0,
-            cur: 0,
+            prev: [0; 2],
+            cur: [0; 2],
         }
     }
 
-    /// The next output sample, or None when `src` runs dry (the state stays as it was: call again later).
-    pub(crate) fn next(&mut self, mut src: impl FnMut() -> Option<i32>) -> Option<i32> {
+    /// The next output frame, or None when `src` runs dry (the state stays as it was: call again later).
+    pub(crate) fn next(&mut self, mut src: impl FnMut() -> Option<[i32; 2]>) -> Option<[i32; 2]> {
         while self.phase >= ONE {
             let s = src()?;
             self.prev = self.cur;
             self.cur = s;
             self.phase -= ONE;
         }
-        let v =
-            self.prev + ((i64::from(self.cur - self.prev) * i64::from(self.phase)) >> 16) as i32;
+        let lane = |p: i32, c: i32| p + ((i64::from(c - p) * i64::from(self.phase)) >> 16) as i32;
+        let v = [
+            lane(self.prev[0], self.cur[0]),
+            lane(self.prev[1], self.cur[1]),
+        ];
         self.phase += self.step;
         Some(v)
     }
@@ -522,6 +549,10 @@ pub struct Stream {
     pub overruns: u32,
     started: bool,
     starving: bool,
+    /// (1.2) the last [`Self::stamp`]: `frames` then, how many of them the ADSP still held, and the fast counter
+    stamped: u64,
+    dsp_frames: u32,
+    at: u32,
 }
 
 impl Stream {
@@ -548,6 +579,9 @@ impl Stream {
             overruns: 0,
             started: false,
             starving: false,
+            stamped: 0,
+            dsp_frames: 0,
+            at: 0,
         })
     }
 
@@ -610,6 +644,19 @@ impl Stream {
             frames: self.frames,
             underruns: self.underruns,
             overruns: self.overruns,
+            dsp_frames: self.dsp_frames,
+            at: self.at,
+        }
+    }
+
+    /// (1.2) After a mix: if `frames` moved, remember the time (`now`, the fast counter) and how many of the
+    /// stream's frames are still in the ADSP (`dsp_frames_48k` at [`RATE`]), for [`Info`].
+    pub fn stamp(&mut self, now: u32, dsp_frames_48k: u32) {
+        if self.frames != self.stamped {
+            self.stamped = self.frames;
+            self.at = now;
+            self.dsp_frames =
+                (u64::from(dsp_frames_48k) * u64::from(self.rate) / u64::from(RATE)) as u32;
         }
     }
 
@@ -622,19 +669,21 @@ impl Stream {
         i32::from(self.volume.min(100)) * 256 / 100
     }
 
-    /// The next output sample at [`RATE`] mono, or None (an underrun if the stream had started).
-    fn next_out(&mut self) -> Option<i32> {
+    /// The next output frame at [`RATE`] (left, right; mono = the average twice), or None (an underrun if the stream
+    /// had started).
+    fn next_out(&mut self, stereo: bool) -> Option<[i32; 2]> {
         let (q, ch, frames) = (&mut self.q, self.channels, &mut self.frames);
         let v = self.rs.next(|| {
             if q.len() < ch as usize {
                 return None;
             }
             *frames += 1;
-            let mut sum = 0i32;
-            for _ in 0..ch {
-                sum += i32::from(q.pop_front().unwrap());
+            let l = i32::from(q.pop_front().unwrap());
+            if ch == 1 {
+                return Some([l; 2]);
             }
-            Some(sum / i32::from(ch))
+            let r = i32::from(q.pop_front().unwrap());
+            Some(if stereo { [l, r] } else { [(l + r) / 2; 2] })
         });
         match v {
             Some(v) => Some(v),
@@ -649,8 +698,14 @@ impl Stream {
     }
 }
 
-/// Mix every playing stream into `out` ([`RATE`] mono, overwritten). Whether any stream contributed.
-pub fn mix<'a>(streams: impl Iterator<Item = &'a mut Stream>, out: &mut [i16]) -> bool {
+/// Mix every playing stream into `out` ([`RATE`], `channels` 1 or 2 interleaved, overwritten). Whether any stream
+/// contributed.
+pub fn mix<'a>(
+    streams: impl Iterator<Item = &'a mut Stream>,
+    out: &mut [i16],
+    channels: usize,
+) -> bool {
+    let stereo = channels == 2;
     let mut acc: Vec<i32> = alloc::vec![0; out.len()];
     let mut any = false;
     for st in streams {
@@ -658,10 +713,12 @@ pub fn mix<'a>(streams: impl Iterator<Item = &'a mut Stream>, out: &mut [i16]) -
             continue;
         }
         let gain = st.gain();
-        for a in acc.iter_mut() {
-            match st.next_out() {
+        for a in acc.chunks_exact_mut(channels) {
+            match st.next_out(stereo) {
                 Some(v) => {
-                    *a += (v * gain) >> 8;
+                    for (a, v) in a.iter_mut().zip(v) {
+                        *a += (v * gain) >> 8;
+                    }
                     any = true;
                 }
                 None => break,
@@ -684,8 +741,8 @@ pub fn capture<'a>(streams: impl Iterator<Item = &'a mut Stream>, input: &[i16])
         let gain = st.gain();
         let mut i = 0;
         let mut dropped = false;
-        while let Some(v) = st.rs.next(|| {
-            let s = input.get(i).map(|&s| i32::from(s));
+        while let Some([v, _]) = st.rs.next(|| {
+            let s = input.get(i).map(|&s| [i32::from(s); 2]);
             i += 1;
             s
         }) {
@@ -799,9 +856,54 @@ mod tests {
             frames: 5_000_000_000,
             underruns: 3,
             overruns: 4,
+            dsp_frames: 7680,
+            at: 0xdead_beef,
         };
         assert_eq!(Info::from_bytes(&i.to_bytes()), Some(i));
         assert_eq!(Info::from_bytes(&[0; 3]), None);
+        assert_eq!(Info::from_bytes(&[0; 28]), None);
+        // a 1.0 client reads the first 24 bytes unchanged; a 1.0 server's 24 bytes read with the new fields 0
+        let old = Info::from_bytes(&i.to_bytes()[..Info::SIZE_1_0]).unwrap();
+        assert_eq!(
+            old,
+            Info {
+                dsp_frames: 0,
+                at: 0,
+                ..i
+            }
+        );
+    }
+
+    #[test]
+    fn stereo_out_keeps_the_channels_and_spreads_mono() {
+        let mut st = Stream::new(48_000, 2, false).unwrap();
+        st.push(&pcm(&[100, 300, -50, -150, 0, 0]));
+        let mut m = Stream::new(48_000, 1, false).unwrap();
+        m.push(&pcm(&[10, 20, 30]));
+        let mut out = [0i16; 6];
+        assert!(mix([&mut st, &mut m].into_iter(), &mut out, 2));
+        // one frame late, each lane on its own; the mono stream in both
+        assert_eq!(out, [0, 0, 110, 310, -30, -130]);
+        assert_eq!(st.frames, 3);
+    }
+
+    #[test]
+    fn the_stamp_pairs_the_count_with_its_time() {
+        let mut st = Stream::new(24_000, 1, false).unwrap();
+        st.push(&pcm(&[1; 8]));
+        let mut out = [0i16; 8];
+        mix(core::iter::once(&mut st), &mut out, 1);
+        st.stamp(1000, 7680);
+        let i = st.info(state::RUNNING, sink::DSP);
+        // 7680 frames at 48 kHz are 3840 of this 24 kHz stream's
+        assert_eq!((i.frames, i.dsp_frames, i.at), (4, 3840, 1000));
+        // the count didn't move: the stamp stays
+        st.stamp(2000, 0);
+        assert_eq!(st.info(state::RUNNING, sink::DSP).at, 1000);
+        mix(core::iter::once(&mut st), &mut out, 1);
+        st.stamp(3000, 0);
+        let i = st.info(state::RUNNING, sink::CLOCK);
+        assert_eq!((i.frames, i.dsp_frames, i.at), (8, 0, 3000));
     }
 
     #[test]
@@ -816,7 +918,7 @@ mod tests {
         let mut st = Stream::new(48_000, 1, false).unwrap();
         st.push(&pcm(&[100, 200, 300, 400]));
         let mut out = [0i16; 4];
-        assert!(mix(core::iter::once(&mut st), &mut out));
+        assert!(mix(core::iter::once(&mut st), &mut out, 1));
         assert_eq!(out, [0, 100, 200, 300]);
         assert_eq!(st.frames, 4);
     }
@@ -826,7 +928,7 @@ mod tests {
         let mut st = Stream::new(48_000, 2, false).unwrap();
         st.push(&pcm(&[100, 300, -50, -150, 0, 0]));
         let mut out = [0i16; 3];
-        mix(core::iter::once(&mut st), &mut out);
+        mix(core::iter::once(&mut st), &mut out, 1);
         assert_eq!(out, [0, 200, -100]);
     }
 
@@ -835,7 +937,7 @@ mod tests {
         let mut st = Stream::new(24_000, 1, false).unwrap();
         st.push(&pcm(&[0, 1000, 2000, 3000]));
         let mut out = [0i16; 6];
-        mix(core::iter::once(&mut st), &mut out);
+        mix(core::iter::once(&mut st), &mut out, 1);
         assert_eq!(out, [0, 0, 0, 500, 1000, 1500]);
     }
 
@@ -852,7 +954,7 @@ mod tests {
                 st.push(&chunk);
                 fed += 441;
             }
-            mix(core::iter::once(&mut st), &mut out);
+            mix(core::iter::once(&mut st), &mut out, 1);
             if st.underruns > 0 {
                 break;
             }
@@ -869,7 +971,7 @@ mod tests {
         b.push(&pcm(&[0, 30_000, -1000]));
         b.volume = 50;
         let mut out = [0i16; 3];
-        mix([&mut a, &mut b].into_iter(), &mut out);
+        mix([&mut a, &mut b].into_iter(), &mut out, 1);
         // one sample late; then 30000 + 15000 saturates
         assert_eq!(out, [0, 0, i16::MAX]);
     }
@@ -878,14 +980,14 @@ mod tests {
     fn an_underrun_is_counted_once_per_dry_spell() {
         let mut st = Stream::new(48_000, 1, false).unwrap();
         let mut out = [0i16; 4];
-        mix(core::iter::once(&mut st), &mut out);
+        mix(core::iter::once(&mut st), &mut out, 1);
         assert_eq!(st.underruns, 0, "never started: no underrun");
         st.push(&pcm(&[1, 2]));
-        mix(core::iter::once(&mut st), &mut out);
-        mix(core::iter::once(&mut st), &mut out);
+        mix(core::iter::once(&mut st), &mut out, 1);
+        mix(core::iter::once(&mut st), &mut out, 1);
         assert_eq!(st.underruns, 1);
         st.push(&pcm(&[3]));
-        mix(core::iter::once(&mut st), &mut out);
+        mix(core::iter::once(&mut st), &mut out, 1);
         assert_eq!(st.underruns, 2);
     }
 
@@ -895,7 +997,7 @@ mod tests {
         st.push(&pcm(&[5, 6]));
         st.paused = true;
         let mut out = [9i16; 2];
-        assert!(!mix(core::iter::once(&mut st), &mut out));
+        assert!(!mix(core::iter::once(&mut st), &mut out, 1));
         assert_eq!(out, [0, 0]);
         assert_eq!(st.queued(), 4);
         assert_eq!(st.underruns, 0);

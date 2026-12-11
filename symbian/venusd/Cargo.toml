@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "venusd"
+description = "VENUSD.EXE: Venus video codec bring-up (firmware from vendor_a through TrustZone PAS 9)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+
+[dependencies]
+e32.workspace = true
+ext4ro.workspace = true
+sys.workspace = true
