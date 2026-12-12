@@ -14,6 +14,9 @@
 //! [`UC_REGION_SIZE`] (Linux `SHARED_QSIZE`, 3 MB) covers all of it.
 
 #![cfg_attr(not(test), no_std)]
+extern crate alloc;
+
+pub mod vdec;
 
 /// One ring: 1024-byte packets x 50 buffers x 16 clients (Linux IFACEQ_QUEUE_SIZE).
 pub const QUEUE_BYTES: u32 = 1024 * 50 * 16;
@@ -217,8 +220,10 @@ pub mod id {
     pub const CMD_SESSION_EMPTY_BUFFER: u32 = 0x211004;
     pub const CMD_SESSION_FILL_BUFFER: u32 = 0x211005;
     pub const CMD_SESSION_FLUSH: u32 = 0x211008;
+    pub const CMD_SESSION_GET_PROPERTY: u32 = 0x211009;
     pub const CMD_SESSION_RELEASE_BUFFERS: u32 = 0x21100b;
     pub const CMD_SESSION_RELEASE_RESOURCES: u32 = 0x21100c;
+    pub const CMD_SESSION_CONTINUE: u32 = 0x21100d;
 
     pub const MSG_SYS_INIT: u32 = 0x20001;
     pub const MSG_SYS_DEBUG: u32 = 0x20004;
@@ -232,6 +237,10 @@ pub mod id {
     pub const MSG_SESSION_STOP: u32 = 0x221003;
     pub const MSG_SESSION_EMPTY_BUFFER: u32 = 0x221007;
     pub const MSG_SESSION_FILL_BUFFER: u32 = 0x221008;
+    pub const MSG_SESSION_FLUSH: u32 = 0x221006;
+    pub const MSG_SESSION_PROPERTY_INFO: u32 = 0x221009;
+    pub const MSG_SESSION_RELEASE_RESOURCES: u32 = 0x22100a;
+    pub const MSG_SESSION_RELEASE_BUFFERS: u32 = 0x22100c;
 
     pub const ARCH_OX: u32 = 1; // HFI_VIDEO_ARCH_OX
     pub const PROP_SYS_DEBUG_CONFIG: u32 = 0x1;
@@ -248,7 +257,177 @@ pub mod id {
     pub const BUFFER_INPUT: u32 = 1;
     pub const BUFFER_OUTPUT: u32 = 2;
     pub const BUFFER_OUTPUT2: u32 = 3;
+    pub const BUFFER_PERSIST: u32 = 4;
+    pub const BUFFER_PERSIST_1: u32 = 5;
+    pub const BUFFER_SCRATCH: u32 = 6; // 4xx numbering
+    pub const BUFFER_SCRATCH_1: u32 = 7;
+    pub const BUFFER_SCRATCH_2: u32 = 8;
+
     pub const EVENT_SYS_ERROR: u32 = 1;
+    pub const EVENT_SESSION_ERROR: u32 = 2;
+    pub const EVENT_SEQUENCE_CHANGED: u32 = 0x100_0003;
+    pub const EVENT_RELEASE_BUFFER_REFERENCE: u32 = 0x100_0006;
+    /// EVENT_SEQUENCE_CHANGED's data1: the buffers set up so far do (not) fit the stream
+    pub const SEQ_SUFFICIENT: u32 = 0x100_0001;
+    pub const SEQ_INSUFFICIENT: u32 = 0x100_0002;
+
+    // session properties (hfi_helper.h); the 4xx layouts are in [`crate::prop`]
+    pub const PROP_FRAME_SIZE: u32 = 0x1001;
+    pub const PROP_UNCOMPRESSED_FORMAT_SELECT: u32 = 0x1003;
+    pub const PROP_PROFILE_LEVEL_CURRENT: u32 = 0x1005;
+    pub const PROP_WORK_MODE: u32 = 0x1015;
+    pub const PROP_VIDEOCORES_USAGE: u32 = 0x2002;
+    pub const PROP_VDEC_MULTI_STREAM: u32 = 0x100_3001;
+    pub const PROP_VDEC_CONCEAL_COLOR: u32 = 0x100_3002;
+    pub const PROP_VDEC_PIXEL_BITDEPTH: u32 = 0x100_3007;
+    pub const PROP_VDEC_PIC_STRUCT: u32 = 0x100_3009;
+    pub const PROP_VDEC_COLOUR_SPACE: u32 = 0x100_300a;
+    pub const PROP_VDEC_ENTROPY: u32 = 0x120_4004;
+    pub const PROP_VDEC_DPB_COUNTS: u32 = 0x120_300e;
+    pub const PROP_BUFFER_COUNT_ACTUAL: u32 = 0x20_1001;
+    pub const PROP_BUFFER_SIZE_ACTUAL: u32 = 0x20_100c;
+    pub const PROP_BUFFER_REQUIREMENTS: u32 = 0x20_2001;
+    pub const EXTRADATA_INPUT_CROP: u32 = 0x0700_000e;
+
+    pub const COLOR_NV12: u32 = 0x2;
+    pub const COLOR_NV12_UBWC: u32 = 0x8002;
+    /// PIXEL_BITDEPTH's value for 10 bits (VIDC_BITDEPTH_10); 8 bits is 0
+    pub const BITDEPTH_10: u32 = 0x2_0002;
+
+    pub const FLAG_EOS: u32 = 0x1;
+    pub const FLAG_DATACORRUPT: u32 = 0x8;
+    pub const FLAG_TIMESTAMPINVALID: u32 = 0x100;
+    pub const FLAG_READONLY: u32 = 0x200;
+    pub const FLAG_DROP_FRAME: u32 = 0x2000_0000;
+
+    pub const FLUSH_OUTPUT: u32 = 0x100_0002;
+    pub const FLUSH_ALL: u32 = 0x100_0004;
+}
+
+/// Session property payloads (HFI 4xx), for [`cmd::session_set_property`].
+pub mod prop {
+    use super::id::*;
+
+    pub fn frame_size(buffer: u32, width: u32, height: u32) -> (u32, [u32; 3]) {
+        (PROP_FRAME_SIZE, [buffer, width, height])
+    }
+    pub fn format(buffer: u32, color: u32) -> (u32, [u32; 2]) {
+        (PROP_UNCOMPRESSED_FORMAT_SELECT, [buffer, color])
+    }
+    pub fn multi_stream(buffer: u32, enable: bool) -> (u32, [u32; 2]) {
+        (PROP_VDEC_MULTI_STREAM, [buffer, enable as u32])
+    }
+    pub fn buffer_size(buffer: u32, size: u32) -> (u32, [u32; 2]) {
+        (PROP_BUFFER_SIZE_ACTUAL, [buffer, size])
+    }
+    /// 4xx: type, count_actual, count_min_host (Linux sets both to the count)
+    pub fn buffer_count(buffer: u32, count: u32) -> (u32, [u32; 3]) {
+        (PROP_BUFFER_COUNT_ACTUAL, [buffer, count, count])
+    }
+    /// 1: one pipe, up to 720p and interlaced; 2: the faster one above
+    pub fn work_mode(mode: u32) -> (u32, [u32; 1]) {
+        (PROP_WORK_MODE, [mode])
+    }
+    /// which vcodec runs the session: bit 0 = vcodec0
+    pub fn cores(mask: u32) -> (u32, [u32; 1]) {
+        (PROP_VIDEOCORES_USAGE, [mask])
+    }
+    /// 4xx: the 8-bit colour (Y | Cb << 8 | Cr << 16) and the 10-bit one (Y | Cb << 10 | Cr << 20)
+    pub fn conceal_color(c8: u32, c10: u32) -> (u32, [u32; 2]) {
+        (PROP_VDEC_CONCEAL_COLOR, [c8, c10])
+    }
+}
+
+/// One buffer type's needs, from [`id::PROP_BUFFER_REQUIREMENTS`] (8 words each).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufReq {
+    pub kind: u32,
+    pub size: u32,
+    pub count_actual: u32,
+    /// the firmware's minimum: 4xx swaps it into the `hold_count` word (Linux hfi_bufreq_get_count_min)
+    pub count_min: u32,
+}
+
+/// The requirements in a SESSION_PROPERTY_INFO's data.
+pub fn bufreqs(data: &[u32]) -> impl Iterator<Item = BufReq> + '_ {
+    data.as_chunks::<8>().0.iter().map(|r| BufReq {
+        kind: r[0],
+        size: r[1],
+        count_min: r[3],
+        count_actual: r[5],
+    })
+}
+
+/// What a SEQUENCE_CHANGED event carries (Linux event_seq_changed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeqChange {
+    pub sufficient: bool,
+    pub width: u32,
+    pub height: u32,
+    /// the firmware's minimum output buffers, 0 if not said
+    pub buf_count: u32,
+    /// left, top, width, height of the picture inside the coded size
+    pub crop: Option<(u32, u32, u32, u32)>,
+    pub bit_depth: u32,
+    pub progressive: bool,
+}
+
+/// Parse a SEQUENCE_CHANGED event's properties (`data1`, `data2` and the words after them).
+pub fn seq_change(data1: u32, count: u32, ext: &[u32]) -> Option<SeqChange> {
+    use id::*;
+    let mut s = SeqChange {
+        sufficient: data1 == SEQ_SUFFICIENT,
+        progressive: true,
+        ..SeqChange::default()
+    };
+    if data1 != SEQ_SUFFICIENT && data1 != SEQ_INSUFFICIENT {
+        return None;
+    }
+    let mut i = 0;
+    for _ in 0..count {
+        let p = *ext.get(i)?;
+        i += 1;
+        let need = |n: usize| ext.get(i..i + n);
+        let n = match p {
+            PROP_FRAME_SIZE => {
+                let v = need(3)?;
+                (s.width, s.height) = (v[1], v[2]);
+                3
+            }
+            PROP_PROFILE_LEVEL_CURRENT | PROP_VDEC_PIXEL_BITDEPTH => {
+                let v = need(2)?;
+                if p == PROP_VDEC_PIXEL_BITDEPTH {
+                    s.bit_depth = v[1];
+                }
+                2
+            }
+            PROP_VDEC_PIC_STRUCT | PROP_VDEC_COLOUR_SPACE | PROP_VDEC_ENTROPY => {
+                let v = need(1)?;
+                if p == PROP_VDEC_PIC_STRUCT {
+                    s.progressive = v[0] == 1; // HFI_INTERLACE_FRAME_PROGRESSIVE
+                }
+                1
+            }
+            PROP_BUFFER_REQUIREMENTS => {
+                s.buf_count = bufreqs(need(8)?).next()?.count_min;
+                8
+            }
+            EXTRADATA_INPUT_CROP => {
+                let v = need(7)?;
+                if v[5] > 0 && v[6] > 0 {
+                    s.crop = Some((v[3], v[4], v[5], v[6]));
+                }
+                7
+            }
+            PROP_VDEC_DPB_COUNTS => {
+                s.buf_count = need(5)?[4];
+                5
+            }
+            _ => 0, // as Linux: an unknown property has no payload
+        };
+        i += n;
+    }
+    Some(s)
 }
 
 /// Command packets, ready for [`write`] (their first word is their size in bytes).
@@ -282,6 +461,58 @@ pub mod cmd {
             enable as u32,
         ]
     }
+    /// A packet of up to 12 words, its size word filled in.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Pkt {
+        w: [u32; 12],
+        n: usize,
+    }
+
+    impl Pkt {
+        fn new(words: &[u32]) -> Self {
+            let mut w = [0; 12];
+            w[1..=words.len()].copy_from_slice(words);
+            w[0] = (words.len() as u32 + 1) * 4;
+            Pkt {
+                w,
+                n: words.len() + 1,
+            }
+        }
+        pub fn words(&self) -> &[u32] {
+            &self.w[..self.n]
+        }
+    }
+
+    /// One session property (a [`crate::prop`] payload).
+    pub fn session_set_property<const N: usize>(
+        session: u32,
+        (ptype, data): (u32, [u32; N]),
+    ) -> Pkt {
+        let mut w = [0u32; 11];
+        w[..4].copy_from_slice(&[CMD_SESSION_SET_PROPERTY, session, 1, ptype]);
+        w[4..4 + N].copy_from_slice(&data);
+        Pkt::new(&w[..4 + N])
+    }
+    pub fn session_get_property(session: u32, ptype: u32) -> Pkt {
+        Pkt::new(&[CMD_SESSION_GET_PROPERTY, session, 1, ptype])
+    }
+    pub fn session_flush(session: u32, kind: u32) -> Pkt {
+        Pkt::new(&[CMD_SESSION_FLUSH, session, kind])
+    }
+    /// Take back one buffer given with SET_BUFFERS (internal: one address), with a reply.
+    pub fn session_release_buffers(session: u32, kind: u32, size: u32, addr: u32) -> Pkt {
+        Pkt::new(&[
+            CMD_SESSION_RELEASE_BUFFERS,
+            session,
+            kind,
+            size,
+            0,
+            1,
+            1,
+            addr,
+        ])
+    }
+
     pub fn session_init(session: u32, domain: u32, codec: u32) -> [u32; 5] {
         [20, CMD_SYS_SESSION_INIT, session, domain, codec]
     }
@@ -393,6 +624,14 @@ pub enum Msg<'a> {
         event: u32,
         data1: u32,
         data2: u32,
+        /// the words after (a SEQUENCE_CHANGED's properties: [`seq_change`])
+        ext: &'a [u32],
+    },
+    /// A session property's value (BUFFER_REQUIREMENTS: [`bufreqs`]).
+    SessionProperty {
+        session: u32,
+        property: u32,
+        data: &'a [u32],
     },
     SessionInit {
         session: u32,
@@ -413,6 +652,8 @@ pub enum Msg<'a> {
     },
     FillBufferDone {
         session: u32,
+        /// 0 = OUTPUT, 1 = OUTPUT2
+        stream: u32,
         error: u32,
         flags: u32,
         timestamp: u64,
@@ -465,6 +706,15 @@ pub fn parse(p: &[u32]) -> Option<Msg<'_>> {
                 event: p[3],
                 data1: p[4],
                 data2: p[5],
+                ext: &p[6..],
+            }
+        }
+        MSG_SESSION_PROPERTY_INFO => {
+            need(5)?;
+            Msg::SessionProperty {
+                session: p[2],
+                property: p[4],
+                data: &p[5..],
             }
         }
         MSG_SYS_SESSION_INIT => {
@@ -489,6 +739,7 @@ pub fn parse(p: &[u32]) -> Option<Msg<'_>> {
             need(25)?;
             Msg::FillBufferDone {
                 session: p[2],
+                stream: p[3],
                 error: p[5],
                 timestamp: (p[6] as u64) << 32 | p[7] as u64,
                 flags: p[8],
@@ -503,7 +754,10 @@ pub fn parse(p: &[u32]) -> Option<Msg<'_>> {
         kind @ (MSG_SYS_SESSION_END
         | MSG_SESSION_LOAD_RESOURCES
         | MSG_SESSION_START
-        | MSG_SESSION_STOP) => {
+        | MSG_SESSION_STOP
+        | MSG_SESSION_FLUSH
+        | MSG_SESSION_RELEASE_RESOURCES
+        | MSG_SESSION_RELEASE_BUFFERS) => {
             need(4)?;
             Msg::SessionDone {
                 kind,
@@ -668,7 +922,8 @@ mod tests {
                 session: 0,
                 event: id::EVENT_SYS_ERROR,
                 data1: 0x1006,
-                data2: 0
+                data2: 0,
+                ext: &[]
             })
         );
     }

@@ -4,10 +4,15 @@
 //! has TrustZone authenticate and start it (PAS 9); then it turns vcodec0 on and off once and logs each state.
 //! VN4: it gives the firmware its HFI queues (a 3 MB uncached buffer in Venus's SMMU window, the `hfi` crate),
 //! starts its control loop, sends SYS_INIT and asks for the image version, and logs the replies.
-//! Run from fshell (`venusd`); a second run stops Venus (which frees its buffers) and loads it again. Nothing starts
-//! it at boot. Venus stays up after it exits: the monitor's `venus` shows its state.
+//! VN5: `venusd --test-decode C:\clip.h264 [frames]` (or a VP9 `.ivf`) decodes a file into NV12 and logs each
+//! picture's checksum and the frame rate (`test.rs`). VN6: plain `venusd` stays up and serves NeoVideo (`serve.rs`).
+//! Run from fshell; a second run stops Venus (which frees its buffers) and loads it again. Nothing starts it at boot.
 #![no_std]
 extern crate alloc;
+
+mod port;
+mod serve;
+mod test;
 
 use alloc::format;
 use alloc::vec;
@@ -24,8 +29,8 @@ const KERR_IN_USE: i32 = -14;
 const KERR_TIMED_OUT: i32 = -33;
 
 // HAL 0x4e2c's VN4 ops (kernel qcom_venus.h)
-const OP_ALLOC: u32 = 6;
-const OP_WAIT: u32 = 9;
+pub(crate) const OP_ALLOC: u32 = 6;
+pub(crate) const OP_WAIT: u32 = 9;
 const OP_CANCEL: u32 = 10;
 const OP_READ: u32 = 11;
 const OP_WRITE: u32 = 12;
@@ -186,8 +191,40 @@ fn reg_write(offset: u32, value: u32) -> Result<(), i32> {
     if r < 0 { Err(r) } else { Ok(()) }
 }
 
+/// An op on a buffer or a register: `{op | seg << 8, offset, len}`, no data.
+pub(crate) fn venus_io(op: u32, offset: u32, len: u32) -> i32 {
+    // SAFETY: ops 5, 7 and 8 take only numbers.
+    unsafe {
+        hal_io(
+            VENUS,
+            Io {
+                a: op,
+                b: offset,
+                len,
+                buf: 0,
+            },
+        )
+    }
+    .0
+}
+
+/// op 6: a buffer in Venus's window, `{handle, iova, size}` in the Io.
+pub(crate) fn venus_alloc(size: u32, cached: bool) -> (i32, Io) {
+    // SAFETY: op 6 writes {handle, iova, size} back into the Io; no buffer.
+    unsafe {
+        hal_io(
+            VENUS,
+            Io {
+                a: OP_ALLOC | (cached as u32) << 8,
+                len: size,
+                ..Io::default()
+            },
+        )
+    }
+}
+
 /// The HFI memory: an uncached chunk shared with Venus, read and written word by word.
-struct Shared {
+pub(crate) struct Shared {
     base: *mut u32,
 }
 
@@ -207,7 +244,7 @@ impl Mem for Shared {
 }
 
 /// Wait up to `ms` for Venus's interrupt: the wrapper's status bits, or KErrTimedOut.
-fn wait_irq(ms: u64) -> i32 {
+pub(crate) fn wait_irq(ms: u64) -> i32 {
     let status = TRequestStatus::pending();
     let s = (&status as *const TRequestStatus).cast_mut().cast();
     // SAFETY: the kernel keeps `s` until it completes it or op 10 cancels it, both before `status` goes away.
@@ -233,7 +270,7 @@ fn wait_irq(ms: u64) -> i32 {
     wait_for_request(&status)
 }
 
-fn send(m: &mut Shared, pkt: &[u32]) -> Result<(), i32> {
+pub(crate) fn send(m: &mut Shared, pkt: &[u32]) -> Result<(), i32> {
     match hfi::write(m, Queue::Cmd, pkt) {
         Ok(true) => reg_write(CPU_IC_SOFTINT, 1 << 15), // the H2A doorbell
         Ok(false) => Ok(()),
@@ -255,7 +292,7 @@ fn log_text(what: &str, words: &[u32]) {
 }
 
 /// Drain the debug queue into the log.
-fn debug_log(m: &mut Shared, pkt: &mut [u32]) {
+pub(crate) fn debug_log(m: &mut Shared, pkt: &mut [u32]) {
     while let Ok(n) = hfi::read(m, Queue::Debug, pkt) {
         if let Some(Msg::Debug { data, .. }) = hfi::parse(&pkt[..n]) {
             log_text("fw", data);
@@ -264,18 +301,8 @@ fn debug_log(m: &mut Shared, pkt: &mut [u32]) {
 }
 
 /// The VN4 gate: the queues to the firmware, its control loop started, SYS_INIT done and its version string.
-fn hfi_boot() -> Result<(), i32> {
-    let (r, io) = unsafe {
-        // SAFETY: op 6 writes {handle, iova, size} back into the Io; no buffer.
-        hal_io(
-            VENUS,
-            Io {
-                a: OP_ALLOC, // uncached
-                len: hfi::UC_REGION_SIZE,
-                ..Io::default()
-            },
-        )
-    };
+fn hfi_boot() -> Result<port::Venus, i32> {
+    let (r, io) = venus_alloc(hfi::UC_REGION_SIZE, false);
     if r < 0 {
         dprintln!("[venusd] queue memory: alloc failed ({})", r);
         return Err(r);
@@ -388,10 +415,32 @@ fn hfi_boot() -> Result<(), i32> {
             core::str::from_utf8(sfr).unwrap_or("(not text)")
         );
     }
-    if init { Ok(()) } else { Err(KERR_TIMED_OUT) }
+    if init {
+        Ok(port::Venus::new(m, chunk))
+    } else {
+        Err(KERR_TIMED_OUT)
+    }
 }
 
-fn main() -> i32 {
+/// What fshell gave after the name (UTF-16 in the kernel's copy), as ASCII.
+fn command_line() -> alloc::string::String {
+    let mut b = vec![0u8; 512];
+    let mut des = e32::sys::TPtr8::new(&mut b);
+    // SAFETY: ProcessCommandLine(KCurrentProcessHandle, TDes8&) writes at most the descriptor's 512 bytes into `b`.
+    unsafe {
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::PROCESS_COMMAND_LINE }>(
+            0xffff_8000,
+            &mut des as *mut _ as u32,
+            0,
+            0,
+        )
+    };
+    let n = des.len().min(b.len());
+    b[..n].chunks(2).map(|c| c[0] as char).collect()
+}
+
+/// Load the firmware and start HFI: Venus ready for sessions.
+fn boot() -> Result<port::Venus, i32> {
     log_state("start");
     if state().a != 0 {
         dprintln!("[venusd] stop first -> {}", venus(4, 0, 0, &[]));
@@ -408,20 +457,37 @@ fn main() -> i32 {
             dprintln!("[venusd] load failed ({})", e);
             log_state("failed");
             venus(4, 0, 0, &[]);
-            return e;
+            return Err(e);
         }
     }
     log_state("running");
-    dprintln!("[venusd] vcodec0 on -> {}", venus(5, 0, 1, &[]));
-    log_state("vcodec0 on");
-    dprintln!("[venusd] vcodec0 off -> {}", venus(5, 0, 0, &[]));
     match hfi_boot() {
-        Ok(()) => 0,
+        Ok(v) => {
+            // vcodec0 runs the sessions (VIDEOCORES_USAGE 1); the firmware power-collapses it between frames
+            dprintln!("[venusd] vcodec0 on -> {}", venus(5, 0, 1, &[]));
+            Ok(v)
+        }
         Err(e) => {
             log_state("hfi failed");
-            e
+            Err(e)
         }
     }
+}
+
+fn main() -> i32 {
+    let line = command_line();
+    let mut args = line.split_whitespace();
+    let test = args.next() == Some("--test-decode");
+    let mut v = match boot() {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if test {
+        let path = args.next().unwrap_or("C:\\venus.h264");
+        let frames = args.next().and_then(|n| n.parse().ok()).unwrap_or(300);
+        return test::run(&mut v, path, frames);
+    }
+    serve::run(v)
 }
 
 e32::main!(main);

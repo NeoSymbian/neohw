@@ -345,6 +345,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "neovideo"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +488,7 @@ dependencies = [
  "ext4ro",
  "hfi",
  "neohw-sys",
+ "neovideo",
 ]
 
 [[package]]

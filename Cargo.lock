@@ -280,6 +280,10 @@ name = "neoaudio"
 version = "0.1.0"
 
 [[package]]
+name = "neovideo"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [

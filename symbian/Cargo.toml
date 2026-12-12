@@ -13,6 +13,7 @@ apr = { path = "../crates/apr" }
 hub-ipc = { path = "../crates/hub-ipc" }
 hub = { path = "../crates/hub" }
 hfi = { path = "../crates/hfi" }
+neovideo = { path = "../crates/neovideo" }
 loc = { path = "../crates/loc" }
 modem = { path = "../crates/modem" }
 modem-ipc = { path = "../crates/modem-ipc" }
