@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# The Symbian side: the neohw EXEs (HWHUB.EXE, MODEMD.EXE, AUDIOD.EXE, GNSSD.EXE, WIFID.EXE, NEONET.EXE, VENUSD.EXE, KEYSTORE.EXE), each a staticlib for build/emitter/build_rust_exe.py
+# The Symbian side: the neohw EXEs (HWHUB.EXE, MODEMD.EXE, AUDIOD.EXE, GNSSD.EXE, WIFID.EXE, NEONET.EXE, VENUSD.EXE, KEYSTORE.EXE, GPUINIT.EXE), each a staticlib for build/emitter/build_rust_exe.py
 # (exes.txt). Its own workspace:
 # built only for targets/armv8a-neosymbian-eabi.json with the pinned nightly (`cargo arm`), like neoui/symbian.
 [workspace]
-members = ["audiod", "gnssd", "hwhub", "keystore", "modemd", "neonet", "sys", "venusd", "wifid"]
+members = ["audiod", "gnssd", "gpuinit", "hwhub", "keystore", "modemd", "neonet", "sys", "venusd", "wifid"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -24,6 +24,12 @@ ext4ro = { path = "../crates/ext4ro" }
 net = { path = "../crates/net" }
 wifi = { path = "../crates/wifi" }
 wpa = { path = "../crates/wpa" }
+
+# shortcut: GPU W1 (GPUINIT.EXE) builds against the unmerged e32-rs `gpu` branch (e32::gpu) in its worktree beside this
+# one, for every pin of e32 here (net, keystore-ipc too); drop this and repin the revs once e32-rs merges it.
+[patch."https://github.com/NeoSymbian/e32-rs"]
+e32 = { path = "../../e32-rs-gpu/crates/e32" }
+e32-sys = { path = "../../e32-rs-gpu/crates/e32-sys" }
 
 [profile.release]
 panic = "abort"

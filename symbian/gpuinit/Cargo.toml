@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "gpuinit"
+description = "GPUINIT.EXE: streams the Adreno's firmware (SQE, GMU, zap) from vendor_a into the NeoGpu driver and starts the GPU"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+
+[dependencies]
+e32.workspace = true
+ext4ro.workspace = true
+sys.workspace = true
