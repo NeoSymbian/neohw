@@ -481,6 +481,11 @@ fn main() -> i32 {
     let line = command_line();
     let mut args = line.split_whitespace();
     let test = args.next() == Some("--test-decode");
+    // started by a client (browser, Files) on demand: a second one must not boot, which resets Venus under the first
+    if !test && serve::running() {
+        dprintln!("[venusd] NeoVideo already served: exiting");
+        return 0;
+    }
     let mut v = match boot() {
         Ok(v) => v,
         Err(e) => return e,

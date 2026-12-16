@@ -428,6 +428,17 @@ impl Future for IrqDone<'_> {
     }
 }
 
+/// Another VENUSD serves NeoVideo.
+pub fn running() -> bool {
+    let (major, minor, build) = neovideo::VERSION;
+    let v = e32::ipc::TVersion {
+        major: major as u8,
+        minor: minor as u8,
+        build: build as u16,
+    };
+    e32::ipc::Session::connect(neovideo::NAME, v).is_ok()
+}
+
 pub fn run(venus: Venus) -> i32 {
     let server = match Server::create(neovideo::NAME) {
         Ok(s) => s,
