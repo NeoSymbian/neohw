@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "keystore"
+description = "KEYSTORE.EXE: NeoKeyStore, the device key in a private folder; seals and unseals clients' secrets (AES-256-GCM)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+
+[dependencies]
+e32.workspace = true
+keystore-ipc.workspace = true
+sys.workspace = true

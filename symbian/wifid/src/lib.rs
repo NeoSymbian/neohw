@@ -2,7 +2,7 @@
 //! WIFID.EXE (docs hardware.md S5, hardware/wifi.md): Wi-Fi without the UI.
 //! - The firmware's start: WLFW over NeoHub (HWHUB routes the modem's QRTR), the MSA, the board data, mission mode.
 //! - Joining: a supplicant thread joins through the kernel (WlanLink) and runs the WPA2 4-way handshake (`wpa`).
-//!   A network that reached "Connected" is remembered (SSID + PMK, never the password) and joined again when it is
+//!   A network that reached "Connected" is remembered (SSID + PMK, never the password; sealed by KEYSTORE, WB10e) and joined again when it is
 //!   seen while nothing is joined; with a remembered network to find, it scans in the background once a minute.
 //! - NeoWifi (`wifi::ipc`) for neoui's Settings: the scan and the link (the kernel's records), join, leave, the switch.
 //! - It starts NEONET (the IP stack). neoui's SYSSTART starts it.
@@ -27,6 +27,7 @@ use e32::sys::err;
 use e32::thread::JoinHandle;
 use e32::{dprintln, time};
 use hub_ipc::Event;
+use keystore_ipc::KeyStore;
 use wifi::ipc::{Connect, fail, op};
 use wifi::kernel::{Link, LinkState, Saved, Scan};
 
@@ -585,10 +586,40 @@ fn read(path: &str) -> Result<Vec<u8>, i32> {
     Ok(b)
 }
 
+/// Save the networks sealed by NeoKeyStore (WB10e): a PMK joins the network as well as its password, so it never
+/// goes to C: in the clear. With no key store nothing is saved (an error). An empty list needs no seal.
 fn store(saved: &Saved) -> Result<(), i32> {
-    sys::replace_private("C:\\private\\e0004002\\", "wifi.dat", &saved.encode()).inspect_err(|e| {
-        dprintln!("[wifid] saving the networks failed ({})", e);
-    })
+    let plain = saved.encode();
+    let bytes = if plain.is_empty() {
+        Ok(plain)
+    } else {
+        KeyStore::connect().and_then(|k| k.seal(&plain))
+    };
+    bytes
+        .and_then(|b| sys::replace_private("C:\\private\\e0004002\\", "wifi.dat", &b))
+        .inspect_err(|e| dprintln!("[wifid] saving the networks failed ({})", e))
+}
+
+/// `wifi.dat`'s networks: unsealed, or a plain file from before WB10e, which is sealed in its place now.
+fn open_saved(bytes: &[u8]) -> Saved {
+    if keystore_ipc::is_sealed(bytes) {
+        return match KeyStore::connect().and_then(|k| k.unseal(bytes)) {
+            Ok(plain) => Saved::decode(&plain),
+            // the file stays: with no key store a save fails too, so it can't be overwritten with fewer networks
+            Err(e) => {
+                dprintln!(
+                    "[wifid] the saved networks can't be unsealed ({}): none for now",
+                    e
+                );
+                Saved::default()
+            }
+        };
+    }
+    let saved = Saved::decode(bytes);
+    if !saved.0.is_empty() && store(&saved).is_ok() {
+        dprintln!("[wifid] the saved networks sealed");
+    }
+    saved
 }
 
 fn main() -> i32 {
@@ -601,7 +632,7 @@ fn main() -> i32 {
     };
     // the networks SYSSTART remembered before S5 move here once
     let saved = match sys::load_private(SAVED, 1024) {
-        Ok(b) => Saved::decode(&b),
+        Ok(b) => open_saved(&b),
         // only when there is no file at all: a read error must not bring back networks a reset forgot
         Err(e) if e != err::KERR_NOT_FOUND && e != err::KERR_PATH_NOT_FOUND => {
             dprintln!(
@@ -619,7 +650,9 @@ fn main() -> i32 {
                     "[wifid] {} remembered networks moved from SYSSTART",
                     old.0.len()
                 );
-                let _ = store(&old);
+                if store(&old).is_ok() {
+                    let _ = Fs::connect().and_then(|fs| fs.delete(OLD_SAVED));
+                }
             }
             old
         }

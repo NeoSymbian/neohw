@@ -16,3 +16,4 @@ e32.workspace = true
 ext4ro.workspace = true
 hfi.workspace = true
 sys.workspace = true
+neovideo.workspace = true

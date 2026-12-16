@@ -14,6 +14,7 @@ test = false
 [dependencies]
 e32.workspace = true
 hub-ipc.workspace = true
+keystore-ipc = { workspace = true, features = ["client"] }
 sys.workspace = true
 wifi.workspace = true
 wpa.workspace = true

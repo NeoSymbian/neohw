@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "keystore-ipc"
+description = "NeoKeyStore: KEYSTORE.EXE's IPC contract and its sealed-blob format (AES-256-GCM under the device key)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+# NeoSymbian/e32-rs, the same revision as neohw's symbian workspace
+e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "f808b4399cb91724821bf89aad43eb31aa3b8111", optional = true }
+
+[features]
+# The client (e32 sessions; it starts KEYSTORE.EXE when it isn't running): for WIFID and others, built for the phone.
+client = ["dep:e32"]

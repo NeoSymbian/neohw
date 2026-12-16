@@ -6,3 +6,4 @@ GNSSD.EXE      0xE0003004  libgnssd.a   stack=0x10000
 NEONET.EXE     0xE0004001  libneonet.a  stack=0x10000 heap=0x2000000
 WIFID.EXE      0xE0004002  libwifid.a   stack=0x10000
 VENUSD.EXE     0xE0003005  libvenusd.a
+KEYSTORE.EXE   0xE0003006  libkeystore.a
