@@ -14,6 +14,7 @@ hub-ipc = { path = "../crates/hub-ipc" }
 hub = { path = "../crates/hub" }
 hfi = { path = "../crates/hfi" }
 keystore-ipc = { path = "../crates/keystore-ipc" }
+neovideo = { path = "../crates/neovideo" }
 loc = { path = "../crates/loc" }
 modem = { path = "../crates/modem" }
 modem-ipc = { path = "../crates/modem-ipc" }

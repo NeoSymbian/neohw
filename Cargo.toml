@@ -21,5 +21,6 @@ members = [
     "crates/wpa",
     "crates/hfi",
     "crates/keystore-ipc",
+    "crates/neovideo",
 ]
 resolver = "2"
