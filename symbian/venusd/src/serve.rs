@@ -11,6 +11,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::pin;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use core::task::{Context, Poll};
 use e32::rt::{self, Either};
 use e32::server::{self, Message, Server, Service};
@@ -325,7 +326,9 @@ fn write_picture(v: &Venus, d: &Decoder, m: &Message, slot: usize, pts_us: i64) 
     if m.des_max_len(1).unwrap_or(0) < ny || m.des_max_len(2).unwrap_or(0) < nuv {
         return KERR_OVERFLOW;
     }
+    let (hz, t0) = (time::fast_counter_hz(), time::fast_counter());
     v.sync(b.iova, b.size, SYNC_FOR_CPU);
+    let t1 = time::fast_counter();
     let (stride, x, y) = (l.stride as usize, x as usize, y as usize);
     let (yo, uvo) = (
         y * stride + x,
@@ -342,11 +345,28 @@ fn write_picture(v: &Venus, d: &Decoder, m: &Message, slot: usize, pts_us: i64) 
             core::slice::from_raw_parts(base.add(uvo), nuv),
         )
     };
-    match m.write8(1, py, 0).and_then(|_| m.write8(2, puv, 0)) {
+    let r = match m.write8(1, py, 0).and_then(|_| m.write8(2, puv, 0)) {
         Ok(()) => 1,
         Err(e) => e,
+    };
+    // the cost of handing a picture over, per 60 (WB10h: 1080p must leave room for 30 fps)
+    let t2 = time::fast_counter();
+    let (ds, dc) = (time::counter_us(t0, t1, hz), time::counter_us(t1, t2, hz));
+    let sync = COST[0].fetch_add(ds, Relaxed) + ds;
+    let copy = COST[1].fetch_add(dc, Relaxed) + dc;
+    if COST[2].fetch_add(1, Relaxed) == 59 {
+        dprintln!(
+            "[venusd] picture hand-over: sync {} us, copy {} us ({} KB) per picture",
+            sync / 60,
+            copy / 60,
+            (ny + nuv) / 1024
+        );
+        COST.iter().for_each(|c| c.store(0, Relaxed));
     }
+    r
 }
+
+static COST: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 impl Service for Video {
     type Session = u32;
