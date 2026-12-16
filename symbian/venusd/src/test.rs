@@ -8,7 +8,7 @@
 //! software decode of the same file can be compared (H.264 is bit-exact). The first picture is written to
 //! `C:\venus0.nv12` (visible size, Y then CbCr). At the end: pictures, time, frame rate, the first picture's delay.
 
-use crate::port::{SYNC_FOR_CPU, Venus};
+use crate::port::{SYNC_FOR_CPU, Venus, perf};
 use crate::wait_irq;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -116,7 +116,9 @@ pub fn run(v: &mut Venus, path: &str, max: u32) -> i32 {
         max
     );
     let mut d = Decoder::new(SESSION, codec, w, h);
+    perf(1);
     if let Err(e) = d.open(v) {
+        perf(0);
         return e;
     }
     let (t0, mut last) = (time::millis(), time::millis());
@@ -226,6 +228,7 @@ pub fn run(v: &mut Venus, path: &str, max: u32) -> i32 {
         sum_all
     );
     close(v, &mut d);
+    perf(0);
     if out > 0 { 0 } else { -20 }
 }
 

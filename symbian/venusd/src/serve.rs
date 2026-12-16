@@ -88,7 +88,9 @@ impl Video {
         }
         self.next_session += 1;
         let mut dec = Decoder::new(0x5e55_0100 + self.next_session, c, w, h);
+        crate::port::perf(1);
         if let Err(e) = dec.open(&mut self.venus) {
+            crate::port::perf(0);
             return msg.complete(e);
         }
         dprintln!("[venusd] open {:?} {}x{} for session {}", c, w, h, owner);
@@ -260,6 +262,7 @@ impl Video {
             d.free(&mut self.venus); // can't happen: OPEN waits for the last close
         }
         let _ = s.dec.close(&mut self.venus);
+        crate::port::perf(0); // the only session: Venus finishes closing at 19.2 MHz
         if s.dec.state() != State::Closed {
             self.closing = Some((s.dec, time::millis()));
         }

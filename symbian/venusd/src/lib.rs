@@ -193,7 +193,7 @@ fn reg_write(offset: u32, value: u32) -> Result<(), i32> {
 
 /// An op on a buffer or a register: `{op | seg << 8, offset, len}`, no data.
 pub(crate) fn venus_io(op: u32, offset: u32, len: u32) -> i32 {
-    // SAFETY: ops 5, 7 and 8 take only numbers.
+    // SAFETY: ops 5, 7, 8 and 13 take only numbers.
     unsafe {
         hal_io(
             VENUS,
