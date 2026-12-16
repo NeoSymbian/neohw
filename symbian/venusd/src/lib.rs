@@ -481,11 +481,17 @@ fn main() -> i32 {
     let line = command_line();
     let mut args = line.split_whitespace();
     let test = args.next() == Some("--test-decode");
-    // started by a client (browser, Files) on demand: a second one must not boot, which resets Venus under the first
-    if !test && serve::running() {
-        dprintln!("[venusd] NeoVideo already served: exiting");
-        return 0;
-    }
+    // started by a client (browser, Files) on demand, often two at once (a page with two players): the name is taken
+    // before the boot, so a second VENUSD exits instead of resetting Venus under the first. A client connecting during
+    // the boot waits for the loop.
+    let server = if test {
+        None
+    } else {
+        match serve::claim() {
+            Some(s) => Some(s),
+            None => return 0,
+        }
+    };
     let mut v = match boot() {
         Ok(v) => v,
         Err(e) => return e,
@@ -495,7 +501,7 @@ fn main() -> i32 {
         let frames = args.next().and_then(|n| n.parse().ok()).unwrap_or(300);
         return test::run(&mut v, path, frames);
     }
-    serve::run(v)
+    serve::run(server.unwrap(), v)
 }
 
 e32::main!(main);

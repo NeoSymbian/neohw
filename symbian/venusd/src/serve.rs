@@ -26,6 +26,9 @@ const TICK_US: i32 = 50_000;
 const OPEN_MS: u64 = 3000;
 /// A closing session Venus doesn't finish in this long has its buffers freed anyway.
 const CLOSE_MS: u64 = 2000;
+/// A session without a request this long (a paused player, a page left in the history) gives Venus to a new OPEN; its
+/// client gets KErrArgument next and decodes in software from there.
+const IDLE_MS: u64 = 2000;
 
 const KERR_NOT_SUPPORTED: i32 = -5;
 const KERR_CANCEL: i32 = -3;
@@ -43,6 +46,8 @@ struct Stream {
     config: Vec<u8>,
     need_config: bool,
     opened_at: u64,
+    /// the owner's last request
+    active_at: u64,
     open: Option<Message>,
     /// a DECODE or DRAIN waiting for an input buffer
     input: Option<Message>,
@@ -67,6 +72,17 @@ struct Video {
 
 impl Video {
     fn open(&mut self, owner: u32, msg: Message) {
+        if let Some(s) = &self.stream
+            && s.open.is_none()
+            && time::millis().saturating_sub(s.active_at) >= IDLE_MS
+        {
+            dprintln!(
+                "[venusd] session {} idle: Venus goes to session {}",
+                s.owner,
+                owner
+            );
+            self.close(s.owner);
+        }
         if self.stream.is_some() || self.next.is_some() {
             return msg.complete(KERR_IN_USE);
         }
@@ -102,6 +118,7 @@ impl Video {
             config,
             need_config: true,
             opened_at: time::millis(),
+            active_at: time::millis(),
             open: Some(msg),
             input: None,
             picture: None,
@@ -385,8 +402,9 @@ impl Service for Video {
             return self.open(me, msg);
         }
         let Some(s) = self.stream.as_mut().filter(|s| s.owner == me) else {
-            return msg.complete(KERR_ARGUMENT); // no OPEN on this session
+            return msg.complete(KERR_ARGUMENT); // no OPEN on this session, or it went idle and lost Venus
         };
+        s.active_at = time::millis();
         match msg.function() {
             op::DECODE | op::DRAIN if s.input.is_none() => s.input = Some(msg),
             op::PICTURE if s.picture.is_none() => s.picture = Some(msg),
@@ -449,24 +467,18 @@ impl Future for IrqDone<'_> {
 }
 
 /// Another VENUSD serves NeoVideo.
-pub fn running() -> bool {
-    let (major, minor, build) = neovideo::VERSION;
-    let v = e32::ipc::TVersion {
-        major: major as u8,
-        minor: minor as u8,
-        build: build as u16,
-    };
-    e32::ipc::Session::connect(neovideo::NAME, v).is_ok()
-}
-
-pub fn run(venus: Venus) -> i32 {
-    let server = match Server::create(neovideo::NAME) {
-        Ok(s) => s,
+/// NeoVideo's name, or `None` (logged) when another VENUSD has it.
+pub fn claim() -> Option<Server> {
+    match Server::create(neovideo::NAME) {
+        Ok(s) => Some(s),
         Err(e) => {
             dprintln!("[venusd] NeoVideo name taken ({}): exiting", e);
-            return 0;
+            None
         }
-    };
+    }
+}
+
+pub fn run(server: Server, venus: Venus) -> i32 {
     dprintln!("[venusd] serving NeoVideo");
     let mut video = Video {
         venus,
