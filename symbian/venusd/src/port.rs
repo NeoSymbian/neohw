@@ -11,6 +11,7 @@ use hfi::{Msg, Queue};
 
 const OP_FREE: u32 = 7;
 const OP_SYNC: u32 = 8;
+const OP_PERF: u32 = 13;
 /// op 8's direction: Venus wrote, the CPU reads
 pub const SYNC_FOR_CPU: u32 = 2;
 
@@ -78,6 +79,16 @@ impl Venus {
             }
         }
         self.pkt = pkt;
+    }
+}
+
+/// HAL op 13: 1 = Venus at 100 MHz with the 1080p30 decode bandwidth (WB10h), 0 = back to 19.2 MHz. A failure
+/// leaves it at 19.2 MHz: decoding still works, slower.
+pub fn perf(level: u32) {
+    let mhz = if level == 1 { "100" } else { "19.2" };
+    match venus_io(OP_PERF, level, 0) {
+        r if r < 0 => dprintln!("[venusd] clock {} MHz failed ({})", mhz, r),
+        _ => dprintln!("[venusd] clock {} MHz", mhz),
     }
 }
 
