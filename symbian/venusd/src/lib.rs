@@ -287,7 +287,7 @@ fn log_text(what: &str, words: &[u32]) {
     dprintln!(
         "[venusd] {}: {}",
         what,
-        core::str::from_utf8(t).unwrap_or("(not text)").trim_end()
+        core::str::from_utf8(t).unwrap_or("(not text)").trim() // its messages start with a newline
     );
 }
 
@@ -355,6 +355,9 @@ fn hfi_boot() -> Result<port::Venus, i32> {
         &mut m,
         &cmd::sys_debug_config(id::DEBUG_MSG_ERROR | id::DEBUG_MSG_FATAL),
     )?;
+    // Linux venus_sys_set_default_properties: the firmware powers vcodec0 itself (its GDSC is in HW control, kernel
+    // VcodecPower); without this it never powers it on and a session's first frame stalls in ResetCore
+    send(&mut m, &cmd::sys_power_control(true))?;
     let mut pkt = vec![0u32; hfi::MAX_PACKET_WORDS];
     let (mut init, mut version, mut irqs, mut a2h) = (false, false, 0, 0);
     let t0 = time::millis();
