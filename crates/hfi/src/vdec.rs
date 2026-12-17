@@ -881,6 +881,26 @@ pub fn avcc_to_annexb(sample: &[u8], len: usize, out: &mut Vec<u8>) -> Option<()
     Some(())
 }
 
+/// The reverse, for the NeoVideo client test: an Annex B access unit (start codes) as avcC samples with 4-byte
+/// lengths, appended to `out`. Bytes before the first start code are dropped.
+pub fn annexb_to_avcc(au: &[u8], out: &mut Vec<u8>) {
+    let mut starts = Vec::new(); // (start code, payload)
+    let mut i = 0;
+    while i + 3 <= au.len() {
+        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            starts.push((if i > 0 && au[i - 1] == 0 { i - 1 } else { i }, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    for (k, &(_, from)) in starts.iter().enumerate() {
+        let to = starts.get(k + 1).map_or(au.len(), |n| n.0);
+        out.extend_from_slice(&((to - from) as u32).to_be_bytes());
+        out.extend_from_slice(&au[from..to]);
+    }
+}
+
 /// An avcC record's NAL length size and its parameter sets as Annex B (sent before the first picture).
 pub fn avcc_config(c: &[u8]) -> Option<(usize, Vec<u8>)> {
     let len = (*c.get(4)? & 3) as usize + 1;
@@ -1341,5 +1361,26 @@ mod tests {
         assert_eq!(len, 4);
         assert_eq!(ps, [0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68]);
         assert_eq!(avcc_config(&c[..9]), None);
+    }
+
+    #[test]
+    fn annexb_to_avcc_round_trip() {
+        let au = [
+            0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 0, 0, 2, 9,
+        ];
+        let mut avcc = Vec::new();
+        annexb_to_avcc(&au, &mut avcc);
+        let want = [
+            0, 0, 0, 3, 0x67, 1, 2, 0, 0, 0, 2, 0x68, 3, 0, 0, 0, 5, 0x65, 0, 0, 2, 9,
+        ];
+        assert_eq!(avcc, want);
+        let mut back = Vec::new();
+        avcc_to_annexb(&avcc, 4, &mut back).unwrap();
+        assert_eq!(
+            back,
+            [
+                0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 0, 0, 2, 9
+            ]
+        );
     }
 }

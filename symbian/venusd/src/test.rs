@@ -20,7 +20,7 @@ const SESSION: u32 = 0x5e55_0001;
 /// No message for this long: the test stops and says where the session was.
 const STALL_MS: u64 = 5000;
 
-fn read_file(path: &str) -> Result<Vec<u8>, i32> {
+pub(crate) fn read_file(path: &str) -> Result<Vec<u8>, i32> {
     let fs = Fs::connect()?;
     let f = File::open(&fs, path, mode::READ | mode::SHARE_READERS_ONLY)?;
     let mut data = Vec::new();
@@ -35,10 +35,10 @@ fn read_file(path: &str) -> Result<Vec<u8>, i32> {
 }
 
 /// The codec, the size if the file says it, and each frame's (start, end) in the file.
-type Feed = (Codec, u32, u32, Vec<(usize, usize)>);
+pub(crate) type Feed = (Codec, u32, u32, Vec<(usize, usize)>);
 
 /// The frames to feed. IVF: a 32-byte header, then 12-byte frame headers.
-fn frames(data: &[u8]) -> Option<Feed> {
+pub(crate) fn frames(data: &[u8]) -> Option<Feed> {
     if data.starts_with(b"DKIF") {
         if data.get(8..12) != Some(b"VP90") {
             return None;

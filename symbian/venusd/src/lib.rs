@@ -6,10 +6,13 @@
 //! starts its control loop, sends SYS_INIT and asks for the image version, and logs the replies.
 //! VN5: `venusd --test-decode C:\clip.h264 [frames]` (or a VP9 `.ivf`) decodes a file into NV12 and logs each
 //! picture's checksum and the frame rate (`test.rs`). VN6: plain `venusd` stays up and serves NeoVideo (`serve.rs`).
+//! `venusd --test-client C:\clip.h264 [frames] [fps] [hold]` decodes through NeoVideo's zero-copy pictures from
+//! another process (`client.rs`).
 //! Run from fshell; a second run stops Venus (which frees its buffers) and loads it again. Nothing starts it at boot.
 #![no_std]
 extern crate alloc;
 
+mod client;
 mod port;
 mod serve;
 mod test;
@@ -425,6 +428,21 @@ fn hfi_boot() -> Result<port::Venus, i32> {
     }
 }
 
+/// This thread's CPU time in µs (ThreadGetCpuTime), 0 if the kernel doesn't count it.
+pub(crate) fn cpu_us() -> i64 {
+    let mut t = 0i64;
+    // SAFETY: ThreadGetCpuTime(KCurrentThreadHandle, TInt64&) writes the 8 bytes of `t`.
+    let r = unsafe {
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::THREAD_GET_CPU_TIME }>(
+            0xffff_8001,
+            &mut t as *mut i64 as u32,
+            0,
+            0,
+        )
+    };
+    if r as i32 == 0 { t } else { 0 }
+}
+
 /// What fshell gave after the name (UTF-16 in the kernel's copy), as ASCII.
 fn command_line() -> alloc::string::String {
     let mut b = vec![0u8; 512];
@@ -480,7 +498,15 @@ fn boot() -> Result<port::Venus, i32> {
 fn main() -> i32 {
     let line = command_line();
     let mut args = line.split_whitespace();
-    let test = args.next() == Some("--test-decode");
+    let first = args.next();
+    if first == Some("--test-client") {
+        // a NeoVideo client in this process: it doesn't boot Venus (the serving VENUSD does)
+        let path = args.next().unwrap_or("C:\\venus.h264");
+        let mut num = || args.next().and_then(|n| n.parse().ok());
+        let (frames, fps, hold) = (num().unwrap_or(300), num().unwrap_or(0), num().unwrap_or(2));
+        return client::run(path, frames, fps, hold as usize);
+    }
+    let test = first == Some("--test-decode");
     // started by a client (browser, Files) on demand, often two at once (a page with two players): the name is taken
     // before the boot, so a second VENUSD exits instead of resetting Venus under the first. A client connecting during
     // the boot waits for the loop.
