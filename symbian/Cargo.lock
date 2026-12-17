@@ -198,6 +198,7 @@ dependencies = [
 [[package]]
 name = "e32"
 version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/e32-rs?rev=3e54ea2559ac059f4a30c4cbcd8b028864fe391b#3e54ea2559ac059f4a30c4cbcd8b028864fe391b"
 dependencies = [
  "critical-section",
  "e32-sys",
@@ -207,6 +208,7 @@ dependencies = [
 [[package]]
 name = "e32-sys"
 version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/e32-rs?rev=3e54ea2559ac059f4a30c4cbcd8b028864fe391b#3e54ea2559ac059f4a30c4cbcd8b028864fe391b"
 
 [[package]]
 name = "ext4ro"
