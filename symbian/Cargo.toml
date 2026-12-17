@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-# The Symbian side: the neohw EXEs (HWHUB.EXE, MODEMD.EXE, AUDIOD.EXE, GNSSD.EXE, WIFID.EXE, NEONET.EXE, VENUSD.EXE, KEYSTORE.EXE), each a staticlib for build/emitter/build_rust_exe.py
+# The Symbian side: the neohw EXEs (HWHUB.EXE, MODEMD.EXE, AUDIOD.EXE, GNSSD.EXE, WIFID.EXE, NEONET.EXE, VENUSD.EXE, KEYSTORE.EXE, GPUINIT.EXE), each a staticlib for build/emitter/build_rust_exe.py
 # (exes.txt). Its own workspace:
 # built only for targets/armv8a-neosymbian-eabi.json with the pinned nightly (`cargo arm`), like neoui/symbian.
 [workspace]
-members = ["audiod", "gnssd", "hwhub", "keystore", "modemd", "neonet", "sys", "venusd", "wifid"]
+members = ["audiod", "gnssd", "gpuinit", "hwhub", "keystore", "modemd", "neonet", "sys", "venusd", "wifid"]
 resolver = "2"
 
 [workspace.dependencies]
 # NeoSymbian/e32-rs, the same revision as neoui
-e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "f808b4399cb91724821bf89aad43eb31aa3b8111", features = ["critical-section"] }
+e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "3e54ea2559ac059f4a30c4cbcd8b028864fe391b", features = ["critical-section"] }
 apr = { path = "../crates/apr" }
 hub-ipc = { path = "../crates/hub-ipc" }
 hub = { path = "../crates/hub" }
@@ -24,6 +24,7 @@ ext4ro = { path = "../crates/ext4ro" }
 net = { path = "../crates/net" }
 wifi = { path = "../crates/wifi" }
 wpa = { path = "../crates/wpa" }
+
 
 [profile.release]
 panic = "abort"

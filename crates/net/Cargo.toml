@@ -24,4 +24,4 @@ smoltcp = { version = "0.14", default-features = false, features = [
 # kernel mutex, is only its fallback), as Slint's do in neoui.
 heapless = { version = "0.9", default-features = false, features = ["portable-atomic-critical-section"] }
 # NeoSymbian/e32-rs, the same revision as neoui (one e32 in SYSSTART)
-e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "f808b4399cb91724821bf89aad43eb31aa3b8111", optional = true }
+e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "3e54ea2559ac059f4a30c4cbcd8b028864fe391b", optional = true }
