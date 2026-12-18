@@ -18,7 +18,7 @@ type Fs = ext4ro::Fs<Vendor>;
 
 const KERR_CORRUPT: i32 = -20;
 const KERR_IN_USE: i32 = -14;
-/// How long `start` is tried again while TrustZone's loader is busy (from GPUINIT's start).
+/// How long `start` is tried again while TrustZone refuses the zap beside another load (from GPUINIT's start).
 const START_MS: u64 = 60_000;
 
 /// `r`, with its error logged against `what`.
@@ -64,14 +64,15 @@ fn zap(gpu: &Gpu, fs: &mut Fs) -> Result<usize, i32> {
 }
 
 fn run() -> Result<(), i32> {
-    let t0 = time::millis();
+    let t0 = time::millis(); // since boot (the kernel's tick count)
+    dprintln!("[gpuinit] starts at boot +{} ms", t0);
     let gpu = step("open NeoGpu", Gpu::open())?;
     let mut fs = step("vendor_a", Fs::open(Vendor).map_err(ext4_err))?;
     let sqe = image(&gpu, &mut fs, fw::SQE, "a630_sqe.fw")?;
     let gmu = image(&gpu, &mut fs, fw::GMU, "a630_gmu.bin")?;
     let zap = zap(&gpu, &mut fs)?;
-    // the zap shares TrustZone's loader with HWHUB's ADSP load (17 MB, can take longer than the kernel's 10 s wait
-    // at boot): try again while it is busy
+    // the zap loads beside HWHUB's ADSP load (17 MB); should TrustZone refuse it there for longer than the kernel's
+    // 10 s, try again until the ADSP is in
     let mut r = gpu.start();
     while r == Err(KERR_IN_USE) && time::millis() - t0 < START_MS {
         dprintln!("[gpuinit] start: the firmware loader is busy, again in 500 ms");
@@ -84,14 +85,15 @@ fn run() -> Result<(), i32> {
     let chip = step("CHIP_ID", gpu.param(param::CHIP_ID))?;
     let hz = step("MAX_FREQ", gpu.param(param::MAX_FREQ))?;
     dprintln!(
-        "[gpuinit] A{} chip {:08x}, {} MHz max, firmware {}+{}+{} bytes in {} ms",
+        "[gpuinit] A{} chip {:08x}, {} MHz max, firmware {}+{}+{} bytes in {} ms; cp running at boot +{} ms",
         gpu_id,
         chip,
         hz / 1_000_000,
         sqe,
         gmu,
         zap,
-        ms
+        ms,
+        t0 + ms
     );
     Ok(())
 }
