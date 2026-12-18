@@ -33,6 +33,10 @@ const MBS_720P: u32 = 3600;
 const DPB_TAG: u32 = 0x100;
 /// Linux's VP9 firmware workaround: at least 11 output buffers.
 const VP9_MIN_OUTPUTS: u32 = 11;
+/// Pictures beyond the firmware's minimum, for a client that holds some (NeoVideo 1.1 SHARED: the browser keeps up to 4
+/// queued or on screen, GL6). With none spare Venus starves, stops taking input, and a DECODE waits for ever (Linux:
+/// the minimum plus the buffers the client asks for).
+const HOST_PICTURES: u32 = 6;
 
 const fn align(v: u32, a: u32) -> u32 {
     (v + a - 1) & !(a - 1)
@@ -486,6 +490,8 @@ impl Decoder {
                         own: Own::Idle,
                         held: false,
                     });
+                }
+                for _ in 0..count + HOST_PICTURES {
                     let buf = port.alloc(nv12, Memory::Output)?;
                     self.pictures.push(Slot {
                         buf,
@@ -1132,7 +1138,11 @@ mod tests {
             .filter(|p| p[1] == CMD_SESSION_FILL_BUFFER)
             .map(|p| (p[3], p[7]))
             .collect();
-        assert_eq!(fills.len(), 10);
+        assert_eq!(
+            fills.len(),
+            10 + HOST_PICTURES as usize,
+            "5 DPB, 5 + the host's pictures"
+        );
         assert_eq!(fills[0], (0, DPB_TAG));
         assert_eq!(fills[5], (1, 0));
         f.take();
