@@ -17,6 +17,9 @@ use sys::{Vendor, ext4_err};
 type Fs = ext4ro::Fs<Vendor>;
 
 const KERR_CORRUPT: i32 = -20;
+const KERR_IN_USE: i32 = -14;
+/// How long `start` is tried again while TrustZone's loader is busy (from GPUINIT's start).
+const START_MS: u64 = 60_000;
 
 /// `r`, with its error logged against `what`.
 fn step<T>(what: &str, r: Result<T, i32>) -> Result<T, i32> {
@@ -67,7 +70,15 @@ fn run() -> Result<(), i32> {
     let sqe = image(&gpu, &mut fs, fw::SQE, "a630_sqe.fw")?;
     let gmu = image(&gpu, &mut fs, fw::GMU, "a630_gmu.bin")?;
     let zap = zap(&gpu, &mut fs)?;
-    step("start", gpu.start())?;
+    // the zap shares TrustZone's loader with HWHUB's ADSP load (17 MB, can take longer than the kernel's 10 s wait
+    // at boot): try again while it is busy
+    let mut r = gpu.start();
+    while r == Err(KERR_IN_USE) && time::millis() - t0 < START_MS {
+        dprintln!("[gpuinit] start: the firmware loader is busy, again in 500 ms");
+        time::sleep(500_000);
+        r = gpu.start();
+    }
+    step("start", r)?;
     let ms = time::millis() - t0;
     let gpu_id = step("GPU_ID", gpu.param(param::GPU_ID))?;
     let chip = step("CHIP_ID", gpu.param(param::CHIP_ID))?;
