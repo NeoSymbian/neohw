@@ -19,7 +19,7 @@ use e32::sys::TRequestStatus;
 use e32::sys::TVersion;
 use e32::{dprintln, time};
 use hfi::vdec::{Codec, Decoder, Out, State, avcc_config, avcc_to_annexb};
-use neovideo::{END, Picture, codec, op};
+use neovideo::{END, Picture, Shared, codec, op, shared};
 
 const TICK_US: i32 = 50_000;
 /// A session that isn't running this long after OPEN: KErrNotSupported (the client decodes in software).
@@ -56,6 +56,11 @@ struct Stream {
     ready: VecDeque<(usize, i64)>,
     ended: bool,
     pictures: u32,
+    /// SHARED pictures the client holds (slot bits), until RELEASE
+    lent: u64,
+    shared: u32,
+    /// this thread's CPU time at OPEN (µs), for the close's line
+    cpu_at_open: i64,
     /// the failure was logged
     reported: bool,
 }
@@ -126,6 +131,9 @@ impl Video {
             ready: VecDeque::new(),
             ended: false,
             pictures: 0,
+            lent: 0,
+            shared: 0,
+            cpu_at_open: crate::cpu_us(),
             reported: false,
         });
     }
@@ -230,7 +238,21 @@ impl Video {
             }
         }
         if let Some(m) = s.picture.take() {
-            if let Some((slot, pts)) = s.ready.pop_front() {
+            if m.function() == op::SHARED
+                && let Some((slot, pts)) = s.ready.pop_front()
+            {
+                match lend(v, &s.dec, &m, slot, pts) {
+                    Ok(h) => {
+                        s.lent |= 1 << slot;
+                        (s.pictures, s.shared) = (s.pictures + 1, s.shared + 1);
+                        m.complete_with_handle(h);
+                    }
+                    Err(e) => {
+                        let _ = s.dec.release(v, slot);
+                        m.complete(e);
+                    }
+                }
+            } else if let Some((slot, pts)) = s.ready.pop_front() {
                 let r = write_picture(v, &s.dec, &m, slot, pts);
                 if r != KERR_OVERFLOW {
                     let _ = s.dec.release(v, slot);
@@ -241,7 +263,7 @@ impl Video {
                 m.complete(r);
             } else if s.ended {
                 m.complete(END);
-            } else if m.int(3) == 0 {
+            } else if m.int(3) & shared::WAIT == 0 {
                 m.complete(0);
             } else {
                 s.picture = Some(m);
@@ -275,7 +297,18 @@ impl Video {
         for (slot, _) in s.ready.drain(..) {
             let _ = s.dec.release(&mut self.venus, slot);
         }
-        dprintln!("[venusd] close: {} pictures", s.pictures);
+        let ms = time::millis() - s.opened_at;
+        let cpu = (crate::cpu_us() - s.cpu_at_open) / 1000;
+        dprintln!(
+            "[venusd] close: {} pictures ({} shared, {} held) in {} ms; VENUSD cpu {} ms ({}.{} %)",
+            s.pictures,
+            s.shared,
+            s.lent.count_ones(),
+            ms,
+            cpu,
+            cpu * 100 / ms.max(1) as i64,
+            cpu * 1000 / ms.max(1) as i64 % 10
+        );
         if let Some((mut d, _)) = self.closing.take() {
             d.free(&mut self.venus); // can't happen: OPEN waits for the last close
         }
@@ -322,6 +355,31 @@ fn fill(s: &mut Stream, m: &Message, dst: *mut u8, cap: usize) -> Result<u32, i3
     buf[pre..pre + out.len()].copy_from_slice(&out);
     s.need_config = false;
     Ok((pre + out.len()) as u32)
+}
+
+/// SHARED: the header; the picture's chunk handle (VENUSD's) to complete with. The CPU's caches are made current
+/// only for a client that reads with the CPU: Venus wrote the picture, a device reads it from memory as it is.
+fn lend(v: &Venus, d: &Decoder, m: &Message, slot: usize, pts_us: i64) -> Result<i32, i32> {
+    let (l, (x, y, w, h)) = d.layout();
+    let b = d.picture(slot).filter(|_| slot < 64).ok_or(KERR_CORRUPT)?;
+    let sh = Shared {
+        picture: Picture {
+            width: w,
+            height: h,
+            stride: l.stride,
+            pts_us,
+        },
+        slot: slot as u32,
+        x,
+        y,
+        uv_offset: l.uv_offset,
+        size: b.size,
+    };
+    m.write8(0, &sh.to_bytes(), 0).map_err(|_| KERR_ARGUMENT)?;
+    if m.int(3) & shared::CPU != 0 {
+        v.sync(b.iova, b.size, SYNC_FOR_CPU);
+    }
+    Ok(b.handle)
 }
 
 /// PICTURE: the header, then the visible Y and CbCr rows straight from the picture buffer.
@@ -407,7 +465,17 @@ impl Service for Video {
         s.active_at = time::millis();
         match msg.function() {
             op::DECODE | op::DRAIN if s.input.is_none() => s.input = Some(msg),
-            op::PICTURE if s.picture.is_none() => s.picture = Some(msg),
+            op::PICTURE | op::SHARED if s.picture.is_none() => s.picture = Some(msg),
+            op::RELEASE => {
+                let slot = msg.int(0) as u32;
+                if slot < 64 && s.lent >> slot & 1 != 0 {
+                    s.lent &= !(1 << slot);
+                    let r = s.dec.release(&mut self.venus, slot as usize);
+                    msg.complete(r.err().unwrap_or(0));
+                } else {
+                    msg.complete(KERR_ARGUMENT);
+                }
+            }
             op::FLUSH if s.flush.is_none() => {
                 for (slot, _) in s.ready.drain(..) {
                     let _ = s.dec.release(&mut self.venus, slot);
